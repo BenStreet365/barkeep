@@ -1,7 +1,7 @@
 # Builds and tests every push and pull request. Ad-hoc signed; uses no secrets.
 # The release workflow runs it too, and signs nothing unless it passes.
 # Changes only to the website or Markdown skip it: neither goes into the build. Cloudflare Pages
-# previews the website on its own.
+# handles website previews; production deploys are gated by pages-deployment.yml.
 name: CI
 
 on:

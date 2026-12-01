@@ -99,3 +99,21 @@ with `file://` URLs to `barkeep-full-<version>.pkg` and its `.sha256` in the sam
 Cloudflare Pages: no build command, `site` as the output directory, and `barkeep.street365.uk`
 as a custom domain. `site/_headers` sets the security headers. Preview with
 `python3 -m http.server --directory site`.
+
+`.github/workflows/pages-deployment.yml` deploys production after a site change is pushed to `main`
+only when GitHub associates that exact commit with a merged pull request targeting `main`. Direct
+pushes do not deploy. Cloudflare's Git integration can continue creating preview deployments for
+pull requests and other branches; these do not change production.
+
+**Required Cloudflare setup:** In the Pages project, set the production branch to `main`, then go
+to **Settings → Build → Branch control** and turn off **Enable automatic production branch
+deployments**. Leave preview deployments enabled if desired. Without disabling Cloudflare's
+automatic production deployments, it could publish a commit independently of this workflow; this
+repository cannot change that dashboard setting.
+
+**Required GitHub Actions configuration:** Add repository secrets `CLOUDFLARE_API_TOKEN` (an
+Account API token with **Cloudflare Pages: Edit** permission) and `CLOUDFLARE_ACCOUNT_ID`, plus
+the repository Actions variable `CLOUDFLARE_PAGES_PROJECT_NAME` with the Pages project name. The
+workflow checks the merged-PR condition before the deploy step receives these credentials. See
+Cloudflare's [Git integration branch controls](https://developers.cloudflare.com/pages/configuration/git-integration/#disable-automatic-deployments)
+and [Wrangler CI deployment guide](https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/).
