@@ -274,14 +274,18 @@ public final class Barkeeper {
         let id = app.bundleIdentifier
         let now = self.now()
         if config.isExcluded(id) {
+            record.source = nil
+            clearPendingUpdate(&record)
             return set(&record, .excluded, "\(app.name) is excluded by the profile")
         }
         if app.isApple {
+            clearPendingUpdate(&record)
             return set(&record, .apple, "\(app.name) is updated by Software Update or the App Store")
         }
         let (resolved, problem) = SourceResolver.resolve(app, config: config)
         guard let source = resolved else {
             record.source = nil
+            clearPendingUpdate(&record)
             return set(&record, .noSource, problem ?? "No update source")
         }
         let due = feedIsDue(record, source: source, options: options, now: checkedAt ?? now)
@@ -298,12 +302,15 @@ public final class Barkeeper {
         }
         record.source = source
         if source.definition.kind == .none, source.origin == .catalog {
+            clearPendingUpdate(&record)
             return set(&record, .unsupported, "\(app.name) is not supported by barkeep: \(source.definition.note ?? "it must not be updated by barkeep")")
         }
         if source.definition.kind == .none {
+            clearPendingUpdate(&record)
             return set(&record, .excluded, "\(app.name) is not managed (AppSources sets it to None)")
         }
         if source.definition.kind == .vendor {
+            clearPendingUpdate(&record)
             return set(&record, .managedElsewhere, "\(app.name) is updated by \(source.definition.note ?? "its own updater")")
         }
 
@@ -360,6 +367,7 @@ public final class Barkeeper {
         record.firstReleased = ([record.firstReleased].compactMap { $0 } + releases.compactMap(\.update.releaseDate)).min()
 
         if source.definition.kind == .appStore {
+            clearPendingUpdate(&record)
             return set(&record, .managedElsewhere, "The App Store has \(app.name) \(available.displayVersion); it is updated by the App Store")
         }
 
@@ -507,6 +515,23 @@ public final class Barkeeper {
     func set(_ record: inout AppRecord, _ status: AppStatus, _ message: String) {
         record.status = status
         record.message = message
+    }
+
+    func clearPendingUpdate(_ record: inout AppRecord) {
+        record.available = nil
+        record.releases = nil
+        record.selected = nil
+        record.feedFailures = nil
+        record.firstSeen = nil
+        record.firstReleased = nil
+        record.versionSeen = nil
+        record.installableAfter = nil
+        record.deadline = nil
+        record.closeAt = nil
+        record.quitRequestedAt = nil
+        record.failures = 0
+        record.lastFailure = nil
+        record.lastAttempt = nil
     }
 
     func save(_ state: inout State) {

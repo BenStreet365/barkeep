@@ -32,9 +32,14 @@ final class BarModel {
     }
 
     var apps: [AppRecord] { state?.apps ?? [] }
-    var waiting: [AppRecord] { apps.filter { $0.available != nil && $0.status != .managedElsewhere } }
+    var waiting: [AppRecord] { apps.filter { $0.available != nil && $0.status.isManagedByBarkeep } }
     var attention: [AppRecord] { apps.filter { [.closingSoon, .waitingForQuit, .failed].contains($0.status) } }
     var userUpdatesAllowed: Bool { state?.allowUserInitiatedUpdates ?? configuration.allowUserInitiatedUpdates }
+
+    func canUpdate(_ record: AppRecord) -> Bool {
+        record.available != nil && userUpdatesAllowed && record.status.isManagedByBarkeep
+            && ![.coolingOff, .installing].contains(record.status)
+    }
 
     var summary: String {
         guard let state else { return "Barkeep's service hasn't reported yet" }
@@ -125,6 +130,10 @@ final class BarModel {
 }
 
 extension AppStatus {
+    var isManagedByBarkeep: Bool {
+        ![.excluded, .unsupported, .apple, .noSource, .managedElsewhere].contains(self)
+    }
+
     var label: String {
         switch self {
         case .upToDate: "Up to date"

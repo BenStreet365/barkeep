@@ -182,6 +182,66 @@ final class UpdateTests: XCTestCase {
         XCTAssertEqual(saved.apps.first?.app.shortVersion, "2.0")
     }
 
+    func testCycleClearsPendingUpdatesWhenAppsBecomeExcludedOrUnmanaged() throws {
+        let excludedID = "\(id).excluded"
+        let unmanagedID = "\(id).unmanaged"
+        try fixtures.makeApp(in: applications, name: "Excluded", bundleID: excludedID, version: "1.0")
+        try fixtures.makeApp(in: applications, name: "Unmanaged", bundleID: unmanagedID, version: "1.0")
+        let (_, zip) = try published(version: "2.0")
+        let feed = try fixtures.write(#"{"v":"2.0"}"#, to: "transition-feed.json")
+        let statePath = fixtures.root.appendingPathComponent("State.json").path
+
+        var config = Fixtures.testConfiguration(scanning: applications)
+        config.appSources = [excludedID, unmanagedID].map {
+            AppSourceDefinition(bundleIdentifier: $0, kind: .json, feedURL: feed.absoluteString,
+                                versionPath: "v", downloadURL: zip.absoluteString)
+        }
+
+        func barkeeper(_ config: Configuration) -> Barkeeper {
+            let b = Barkeeper(config: config, log: Fixtures.quietLog())
+            b.statePath = statePath
+            b.stateMustBeRootOwned = false
+            b.effectiveUID = 501
+            b.scanner.isRoot = false
+            b.scanner.homes = []
+            b.updater = makeUpdater(config)
+            return b
+        }
+
+        var options = CycleOptions()
+        options.checkFeeds = true
+        options.install = false
+        let discovered = barkeeper(config).cycle(options)
+        for bundleID in [excludedID, unmanagedID] {
+            let record = try XCTUnwrap(discovered.apps.first { $0.app.bundleIdentifier == bundleID })
+            XCTAssertNotNil(record.available)
+            XCTAssertNotNil(record.releases)
+        }
+
+        config.excludedBundleIdentifiers = [excludedID]
+        config.appSources = [AppSourceDefinition(bundleIdentifier: unmanagedID, kind: .none)]
+        let transitioned = barkeeper(config).cycle(options)
+
+        for bundleID in [excludedID, unmanagedID] {
+            let record = try XCTUnwrap(transitioned.apps.first { $0.app.bundleIdentifier == bundleID })
+            XCTAssertEqual(record.status, .excluded)
+            XCTAssertNil(record.available)
+            XCTAssertNil(record.releases)
+            XCTAssertNil(record.selected)
+            XCTAssertNil(record.firstSeen)
+            XCTAssertNil(record.firstReleased)
+            XCTAssertNil(record.versionSeen)
+            XCTAssertNil(record.installableAfter)
+            XCTAssertNil(record.deadline)
+            XCTAssertNil(record.closeAt)
+            XCTAssertNil(record.quitRequestedAt)
+            XCTAssertNil(record.feedFailures)
+            XCTAssertEqual(record.failures, 0)
+            XCTAssertNil(record.lastFailure)
+            XCTAssertNil(record.lastAttempt)
+        }
+    }
+
     func testCycleSkipsExcludedAndUnknownApps() throws {
         try fixtures.makeApp(in: applications, name: "Excluded", bundleID: "com.example.excluded", version: "1")
         try fixtures.makeApp(in: applications, name: "Mystery", bundleID: "com.example.mystery", version: "1")

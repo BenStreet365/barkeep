@@ -58,7 +58,7 @@ struct WaitingRow: View {
                 Text(detail).font(.caption).foregroundStyle(record.status == .closingSoon ? .orange : .secondary).lineLimit(2)
             }
             Spacer()
-            if model.userUpdatesAllowed, record.status != .coolingOff, record.status != .installing {
+            if model.canUpdate(record) {
                 Button(model.updating.contains(record.app.path) ? "…" : "Update") { delegate.confirmAndUpdate(record) }
                     .controlSize(.small)
                     .disabled(model.updating.contains(record.app.path))

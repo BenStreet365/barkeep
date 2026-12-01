@@ -265,7 +265,7 @@ struct AppDetail: View {
     @AppStorage("ShowsMoreInfo") private var showsMoreInfo = false
 
     var canUpdate: Bool {
-        record.available != nil && model.userUpdatesAllowed && ![.coolingOff, .installing, .managedElsewhere].contains(record.status)
+        model.canUpdate(record)
     }
 
     /// The release that will be installed, when it isn't the newest one.
