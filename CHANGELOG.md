@@ -3,6 +3,15 @@
 Release notes for barkeep. The release workflow publishes the section for each version as its
 GitHub Release notes, so write them for admins.
 
+## 0.4.1
+
+### Fixed
+
+- Updating barkeep now stops every copy of Barkeep.app that's running, so the old version no
+  longer stays open beside the new one. Before, only the copy started at login was restarted, so
+  a copy opened from Finder kept running. Barkeep.app is also restarted for every logged-in user
+  now, not only the one at the screen.
+
 ## 0.4.0
 
 ### Added

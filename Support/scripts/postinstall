@@ -12,15 +12,29 @@ LABEL=uk.street365.barkeep.daemon
 /bin/launchctl print "system/$LABEL" > /dev/null 2>&1 || /bin/launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist" || echo "Could not load $LABEL" >&2
 
 AGENT=uk.street365.barkeep.agent
+APP_BINARY=/Applications/Barkeep.app/Contents/MacOS/Barkeep
+# Every user with a session, not only the one at the screen: with fast user switching, the others
+# would otherwise keep running the old Barkeep.app.
+SESSION_UIDS=$(/bin/ps -axo uid=,comm= | /usr/bin/awk '$2 ~ /\/loginwindow$/ && $1 > 500 { print $1 }' | /usr/bin/sort -u)
+
+# launchd ties the agent to the code it first saw, so a new Barkeep.app must be registered afresh:
+# the agent is unloaded here and loaded again below. Barkeep.app installs nothing, so stopping it
+# interrupts no update.
 if [ -f "/Library/LaunchAgents/$AGENT.plist" ]; then
-    CONSOLE_UID=$(/usr/bin/stat -f %u /dev/console)
-    if [ "$CONSOLE_UID" -gt 500 ] 2>/dev/null; then
-        # Loaded again even when already loaded: launchd ties the agent to the code it first saw,
-        # and a new Barkeep.app must be registered afresh. The agent installs nothing, so
-        # stopping it here interrupts no update.
-        /bin/launchctl enable "gui/$CONSOLE_UID/$AGENT" > /dev/null 2>&1
-        /bin/launchctl bootout "gui/$CONSOLE_UID/$AGENT" > /dev/null 2>&1
-        /bin/launchctl bootstrap "gui/$CONSOLE_UID" "/Library/LaunchAgents/$AGENT.plist" || echo "Could not load $AGENT" >&2
-    fi
+    for USER_ID in $SESSION_UIDS; do
+        /bin/launchctl enable "gui/$USER_ID/$AGENT" > /dev/null 2>&1
+        /bin/launchctl bootout "gui/$USER_ID/$AGENT" > /dev/null 2>&1
+    done
+fi
+
+# A Barkeep.app the agent didn't start (opened from Finder, say after Quit in the menu bar icon's
+# menu) is not stopped by the bootout, and would keep running the old version beside the new one.
+# Quit (Command-Q) only closes its windows, so it is stopped with a signal instead.
+/usr/bin/pkill -TERM -f "^$APP_BINARY( |\$)" > /dev/null 2>&1
+
+if [ -f "/Library/LaunchAgents/$AGENT.plist" ]; then
+    for USER_ID in $SESSION_UIDS; do
+        /bin/launchctl bootstrap "gui/$USER_ID" "/Library/LaunchAgents/$AGENT.plist" || echo "Could not load $AGENT for user $USER_ID" >&2
+    done
 fi
 exit 0
