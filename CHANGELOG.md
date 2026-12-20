@@ -3,6 +3,62 @@
 Release notes for barkeep. The release workflow publishes the section for each version as its
 GitHub Release notes, so write them for admins.
 
+## 0.5.0
+
+### Added
+
+- `barkeep doctor [--json]` checks the daemon, binary path safety, Gatekeeper mode, profile
+  warnings, state freshness, App Management (exit 44) errors, failed apps and barkeep's own
+  update status in one place, for troubleshooting and MDM scripts.
+- **Barkeep → Check for Barkeep Updates…** (and the right-click menu bar menu and Settings)
+  checks barkeep itself for updates and lets users install a ready update when policy allows.
+  Checking monitored apps is now clearly labelled **Check Apps** / **Check Apps for Updates**
+  (`⌘R` in the File menu, toolbar and popover).
+- **Update All** in Barkeep.app's toolbar and menu bar popover installs all ready updates in
+  sequence when more than one app is ready.
+- **Release Notes…** link in Barkeep.app's inspector when a Sparkle appcast provides an HTTPS
+  release notes URL.
+- Barkeep's Settings window and `State.json` now show barkeep's own self-update status and last
+  check time.
+- Conditional `If-None-Match` (ETag) caching for GitHub, electron-builder, Sparkle and JSON
+  feeds, plus per-cycle feed deduplication when multiple installs share a feed, to avoid hitting
+  GitHub's unauthenticated rate limit behind corporate NAT.
+
+### Changed
+
+- **Security:** XML feed and package metadata parsing disables external entity and DTD loading
+  (`.nodeLoadExternalEntitiesNever`).
+- **Security:** Zip and tar archives are now extracted as `nobody` with an uncompressed size
+  limit, and LaunchServices registration drops privileges via barkeep's own helper instead of
+  calling `sudo`.
+- **Security:** Installer packages whose `PackageInfo` declares the app's version are checked
+  for downgrades and pinned cooling-off ceilings before `/usr/sbin/installer` runs as root;
+  post-install fallback verification now runs a full code-signature check instead of reading
+  unverified claimed identity.
+- **Security:** Daemon XPC handling bounds concurrent requests, deduplicates in-flight updates
+  per app, and rate-limits rapid `.updateNow` requests.
+- Barkeep.app's menu bar badge now appears only for actionable states (ready to quit, closing
+  soon, or failed), staying quiet while updates are still cooling off.
+- Closing-soon notifications now respect `RelaunchAfterUpdate`, warn that unsaved work may be
+  lost when `ForceQuitAtDeadline` is enabled, and send a final 5-minute warning for grace
+  periods of 10 minutes or longer.
+- Daemon profile warnings are logged at `WARN` only when they change instead of repeating at
+  `DEBUG` every minute.
+
+### Fixed
+
+- `barkeep update` now preserves the specific failure exit code (such as `44` for App Management,
+  `20` for feed errors, or `22`–`27` for signature, Gatekeeper, checksum and downgrade failures)
+  instead of returning generic `50`.
+- Unknown keys in configuration profiles, `AppSources`, and `AppSettings` now produce warnings
+  in `barkeep show-config` and `barkeep doctor` (while ignoring standard `Payload*` metadata).
+- `AppSettings` bundle ID matching is now case-insensitive, matching `ExcludedBundleIdentifiers`,
+  `IncludedBundleIdentifiers`, and `AppSources`.
+- Notifications and the Update Now confirmation dialog now display the version actually being
+  installed (the selected cooled-off release) for frequently-updating apps.
+- `AppScanner` now includes a logged-in network console user's home folder when scanning `~`,
+  matching `Visibility`.
+
 ## 0.4.1
 
 ### Fixed

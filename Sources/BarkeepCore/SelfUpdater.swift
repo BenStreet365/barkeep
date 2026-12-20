@@ -515,7 +515,7 @@ public final class SelfUpdater {
     }
 
     static func packageVersion(fromPackageInfo data: Data) -> String? {
-        guard let document = try? XMLDocument(data: data), let root = document.rootElement(), root.name == "pkg-info",
+        guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]), let root = document.rootElement(), root.name == "pkg-info",
               root.attribute(forName: "identifier")?.stringValue == Configuration.domain,
               let version = root.attribute(forName: "version")?.stringValue, !version.isEmpty else { return nil }
         return version

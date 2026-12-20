@@ -338,10 +338,17 @@ the code requirement and the login items rule with your Team ID
 Barkeep.app is started in every user's session at login by a LaunchAgent, unless `OpenAtLogin`
 (or, when the profile leaves it out, the user's own setting) is off. It:
 
-- shows a menu bar icon (unless `ShowInMenuBar` is off), with a dot when updates are waiting and an
-  orange dot when an app is about to close. A click shows what's waiting; a right click (or
-  Control-click) gives Check for Updates, Open Barkeep, Settings, About Barkeep and Quit;
-- opens a window listing the apps, how each updates, where its update stands, and why (a
+- shows a menu bar icon (unless `ShowInMenuBar` is off), with a dot only when an update needs
+  attention (blue when ready to install after quitting, orange when closing soon or failed; updates
+  still cooling off stay quiet). A click shows what's waiting or failed (with **Check Apps** and,
+  when multiple apps are ready, **Update All**); a right click (or Control-click) gives **Check
+  Apps for Updates**, **Open Barkeep**, **Settings**, **About Barkeep**, **Check for Barkeep
+  Updates…** and **Quit**;
+- in the menu bar, **Barkeep → Check for Barkeep Updates…** (and the button in Settings) checks
+  barkeep itself for updates; **File → Check Apps for Updates** (and **Check Apps** in the toolbar
+  and popover) checks the apps barkeep monitors;
+- opens a window listing the apps, how each updates, where its update stands, and why, with a
+  **Release Notes…** link when a Sparkle feed supplies one (a
   standard user sees the apps outside home folders and those in their own; administrators see
   every user's). Its Filter menu hides apps by status and shows or hides columns; by default it
   hides apps with an unknown source or updated elsewhere, and the Source and Location columns.
@@ -373,6 +380,7 @@ barkeep inspect <path.app> [--json]     Everything barkeep knows about one app
 barkeep update <id|path> [--json]       Update one app now (asks it to quit if it is open)
 barkeep run [--app <id|path>] [--check-feeds]  One full pass, installing what policy allows (root)
 barkeep show-config [--json]            Effective settings
+barkeep doctor [--json]                 Check barkeep's health, permissions and settings
 barkeep self-update [--check] [--latest]  Update barkeep itself
 barkeep uninstall [--dry-run]           Remove barkeep (root)
 barkeep daemon                          What launchd runs

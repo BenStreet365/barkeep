@@ -157,11 +157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         button.image = image
         button.toolTip = "Barkeep: \(model.summary)"
         // The logo stays a template, so it follows the menu bar; only the badge has a colour.
-        // A small badge only when the user may need to act.
+        // A small badge only when the user may need to act (never for cooling-off updates alone).
         let badge = badgeView(on: button)
-        if model.attention.contains(where: { $0.status == .closingSoon }) {
+        if model.actionable.contains(where: { $0.status == .closingSoon || $0.status == .failed }) {
             badge.color = .systemOrange
-        } else if model.waiting.count > 0 {
+        } else if !model.actionable.isEmpty {
             badge.color = .controlAccentColor
         } else {
             badge.color = nil
@@ -207,12 +207,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let summary = menu.addItem(withTitle: model.summary, action: nil, keyEquivalent: "")
         summary.isEnabled = false
         menu.addItem(.separator())
-        let check = add("Check for Updates", #selector(checkNow), symbol: "arrow.clockwise", to: menu)
+        let check = add("Check Apps for Updates", #selector(checkNow), symbol: "arrow.clockwise", to: menu)
         check.isEnabled = model.userUpdatesAllowed && !model.checking
         if !model.userUpdatesAllowed { check.toolTip = "Turned off by your administrator" }
         add("Open Barkeep", #selector(openMainWindow), symbol: "macwindow", to: menu)
         add("Settings…", #selector(showSettings), symbol: "gear", to: menu)
         add("About Barkeep", #selector(showAbout), symbol: "info.circle", to: menu)
+        let selfCheck = add("Check for Barkeep Updates…", #selector(checkSelfUpdate), symbol: "arrow.down.app", to: menu)
+        selfCheck.isEnabled = !model.checkingSelfUpdate
         menu.addItem(.separator())
         add("Quit Barkeep", #selector(quitCompletely), symbol: "power", to: menu)
         return menu
@@ -328,11 +330,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func checkNow() { model.checkNow() }
     @objc func openMainWindow() { showMainWindow() }
 
+    @objc func checkSelfUpdate() {
+        popover?.performClose(nil)
+        model.checkSelfUpdate { [weak self] report, error in
+            guard let self else { return }
+            let alert = NSAlert()
+            guard let report else {
+                alert.messageText = "Couldn't check for Barkeep updates"
+                alert.informativeText = error ?? "An unexpected error occurred."
+                alert.addButton(withTitle: "OK")
+                NSApp.activate()
+                alert.runModal()
+                return
+            }
+            switch report.action {
+            case .upToDate:
+                alert.messageText = "Barkeep is up to date"
+                alert.informativeText = "Barkeep \(report.currentVersion) is the newest version available."
+                alert.addButton(withTitle: "OK")
+            case .available:
+                let readyNow = (report.installableAfter ?? .distantPast) <= Date()
+                if readyNow, self.model.configuration.automaticSelfUpdates, self.model.userUpdatesAllowed {
+                    alert.messageText = "Barkeep \(report.availableVersion ?? "") is available"
+                    alert.informativeText = "You are running Barkeep \(report.currentVersion). Barkeep can install the update and restart."
+                    alert.addButton(withTitle: "Update Barkeep")
+                    alert.addButton(withTitle: "Later")
+                    NSApp.activate()
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        self.model.installSelfUpdate()
+                    }
+                    return
+                }
+                alert.messageText = "Barkeep \(report.availableVersion ?? "") is available"
+                if !self.model.configuration.automaticSelfUpdates {
+                    alert.informativeText = "\(report.message). Automatic updates of Barkeep are turned off by AutomaticSelfUpdates."
+                } else {
+                    alert.informativeText = report.message
+                }
+                alert.addButton(withTitle: "OK")
+            case .deferred, .waitingForIdle:
+                alert.messageText = "Barkeep \(report.availableVersion ?? "") is available"
+                alert.informativeText = report.message
+                alert.addButton(withTitle: "OK")
+            case .failed:
+                alert.messageText = "Couldn't check for Barkeep updates"
+                alert.informativeText = report.message
+                alert.addButton(withTitle: "OK")
+            default:
+                alert.messageText = "Barkeep Updates"
+                alert.informativeText = report.message
+                alert.addButton(withTitle: "OK")
+            }
+            NSApp.activate()
+            alert.runModal()
+        }
+    }
+
     func confirmAndUpdate(_ record: AppRecord) {
         if model.isRunning(record) {
+            let version = (record.selected ?? record.available)?.displayVersion ?? ""
+            let relaunch = model.state?.relaunchAfterUpdate ?? model.configuration.relaunchAfterUpdate
             let alert = NSAlert()
             alert.messageText = "Update \(record.app.displayName) now?"
-            alert.informativeText = "It will quit to install version \(record.available?.displayVersion ?? "") and open again when it's done. It will ask you to save anything unsaved."
+            alert.informativeText = "It will quit to install version \(version)\(relaunch ? " and open again when it's done" : ""). It will ask you to save anything unsaved."
             alert.addButton(withTitle: "Update Now")
             alert.addButton(withTitle: "Cancel")
             NSApp.activate()
@@ -340,6 +400,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             agent?.userRequestedUpdate(record)
         }
         model.updateNow(record)
+    }
+
+    func confirmAndUpdateAll(_ records: [AppRecord]) {
+        let running = records.filter { model.isRunning($0) }
+        if !running.isEmpty {
+            let relaunch = model.state?.relaunchAfterUpdate ?? model.configuration.relaunchAfterUpdate
+            let names = running.map(\.app.displayName).joined(separator: ", ")
+            let alert = NSAlert()
+            alert.messageText = "Update \(records.count) apps now?"
+            alert.informativeText = "These open apps will quit to install their updates\(relaunch ? " and open again when done" : ""): \(names). They will ask you to save anything unsaved."
+            alert.addButton(withTitle: "Update All")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate()
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            for record in running { agent?.userRequestedUpdate(record) }
+        }
+        model.updateAll(records)
     }
 
     /// The standard menus: Barkeep, File, Edit, Window and Help.
@@ -356,8 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         let appMenu = submenu("Barkeep")
         own(appMenu.addItem(withTitle: "About Barkeep", action: #selector(showAbout), keyEquivalent: ""))
-        appMenu.addItem(.separator())
-        own(appMenu.addItem(withTitle: "Check for Updates", action: #selector(checkNow), keyEquivalent: "r"))
+        own(appMenu.addItem(withTitle: "Check for Barkeep Updates…", action: #selector(checkSelfUpdate), keyEquivalent: ""))
         appMenu.addItem(.separator())
         own(appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ","))
         appMenu.addItem(.separator())
@@ -374,6 +450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         appMenu.addItem(withTitle: "Quit Barkeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let fileMenu = submenu("File")
+        own(fileMenu.addItem(withTitle: "Check Apps for Updates", action: #selector(checkNow), keyEquivalent: "r"))
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
         let editMenu = submenu("Edit")
@@ -397,9 +475,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return main
     }
 
-    /// Check for Updates is dimmed while a check runs or when the profile turns it off.
+    /// Check Apps for Updates is dimmed while a check runs or when the profile turns it off.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        item.action == #selector(checkNow) ? model.userUpdatesAllowed && !model.checking : true
+        if item.action == #selector(checkNow) { return model.userUpdatesAllowed && !model.checking }
+        if item.action == #selector(checkSelfUpdate) { return !model.checkingSelfUpdate }
+        return true
     }
 }
 

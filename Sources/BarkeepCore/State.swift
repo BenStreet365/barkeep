@@ -37,6 +37,7 @@ public struct KnownRelease: Codable, Sendable, Equatable {
     /// Failed attempts at installing it; later attempts back off.
     public var failures = 0
     public var lastFailure: String?
+    public var lastExitCode: Int32?
     public var lastAttempt: Date?
     /// Why barkeep gave up on this release (its download is gone, or no longer what the feed
     /// described). A newer one is installed instead when it has cooled off.
@@ -95,7 +96,11 @@ public struct AppRecord: Codable, Sendable, Equatable, Identifiable {
     public var failures = 0
     /// Why the last attempt at `available` failed.
     public var lastFailure: String?
+    /// Exit code of the last failure (for `barkeep update` and `barkeep doctor`).
+    public var lastExitCode: Int32?
     public var lastAttempt: Date?
+    /// Whether `ForceQuitAtDeadline` is effectively enabled for this app.
+    public var forceQuit: Bool?
 
     public init(app: InstalledApp, status: AppStatus, message: String) {
         self.app = app
@@ -104,6 +109,18 @@ public struct AppRecord: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var needsAttention: Bool { [.waitingForQuit, .closingSoon, .installing].contains(status) }
+}
+
+/// Cached ETag and parsed releases for a feed URL, so unchanged feeds (304 Not Modified)
+/// do not count against rate limits such as GitHub's 60 unauthenticated requests per hour.
+public struct FeedCacheEntry: Codable, Sendable, Equatable {
+    public var etag: String
+    public var releases: [AvailableUpdate]
+
+    public init(etag: String, releases: [AvailableUpdate]) {
+        self.etag = etag
+        self.releases = releases
+    }
 }
 
 /// What the daemon remembers between runs: `/Library/Application Support/uk.street365.barkeep/State.json`,
@@ -132,6 +149,10 @@ public struct State: Codable, Sendable, Equatable {
     public var allowUserInitiatedUpdates = true
     public var showInMenuBar: Bool?
     public var openAtLogin: Bool?
+    public var relaunchAfterUpdate: Bool?
+    public var forceQuitAtDeadline: Bool?
+    /// Cached ETags for update feeds, keyed by `UpdateFinder.cacheKey(for:source:)`.
+    public var feedCache: [String: FeedCacheEntry]?
     /// Whether Gatekeeper is on, for Barkeep.app's Settings window. With it off, barkeep checks
     /// notarisation itself.
     public var gatekeeper: Gatekeeper.Mode?

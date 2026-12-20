@@ -9,19 +9,19 @@ struct MenuView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: model.waiting.isEmpty ? "checkmark.seal.fill" : "arrow.down.circle.fill")
+                Image(systemName: model.actionable.isEmpty && model.waiting.isEmpty ? "checkmark.seal.fill" : "arrow.down.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(model.waiting.isEmpty ? .green : .accentColor)
+                    .foregroundStyle(model.actionable.isEmpty && model.waiting.isEmpty ? .green : (model.actionable.contains(where: { $0.status == .closingSoon || $0.status == .failed }) ? .orange : .accentColor))
                 Text(model.summary).font(.headline)
             }
 
-            if !model.waiting.isEmpty {
+            if !model.popoverApps.isEmpty {
                 Divider()
-                ForEach(model.waiting.prefix(8)) { record in
+                ForEach(model.popoverApps.prefix(8)) { record in
                     WaitingRow(record: record, model: model, delegate: delegate)
                 }
-                if model.waiting.count > 8 {
-                    Text("and \(model.waiting.count - 8) more…").font(.caption).foregroundStyle(.secondary)
+                if model.popoverApps.count > 8 {
+                    Text("and \(model.popoverApps.count - 8) more…").font(.caption).foregroundStyle(.secondary)
                 }
             }
 
@@ -32,8 +32,13 @@ struct MenuView: View {
             Divider()
             HStack {
                 if model.userUpdatesAllowed {
-                    Button(model.checking ? "Checking…" : "Check for Updates") { model.checkNow() }
+                    Button(model.checking ? "Checking…" : "Check Apps") { model.checkNow() }
                         .disabled(model.checking)
+                        .help("Check monitored apps for updates")
+                    if model.readyToUpdate.count > 1 {
+                        Button("Update All") { delegate.confirmAndUpdateAll(model.readyToUpdate) }
+                            .disabled(!model.updating.isEmpty)
+                    }
                 }
                 Spacer()
                 Button("Open Barkeep") { delegate.showMainWindow() }

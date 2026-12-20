@@ -81,7 +81,7 @@ public final class AppUpdater {
         log.info("Downloading \(app.name) \(update.displayVersion) from \(raw)")
         try HTTPClient.download(url, to: download, maxBytes: Int64(config.maximumDownloadSizeMB) * 1024 * 1024,
                                 allowFile: config.allowFileURLs)
-        try verifyDownload(download, update: update, app: app)
+        try verifyDownload(download, update: update, app: app, source: source.definition)
 
         guard let kind = ArchiveKind.detect(download) else {
             throw BarkeepError(.archiveError, "The download from \(raw) is not a zip, disk image, package or tar archive")
@@ -99,11 +99,49 @@ public final class AppUpdater {
             let found = try Archive.findApp(bundleID: app.bundleIdentifier, in: image.volumes)
             return try installApp(found, replacing: app, source: source.definition, notNewerThan: limit)
         case .zip, .tar:
-            let extracted = work.appendingPathComponent("extracted")
-            try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            try Archive.extract(download, kind: kind, into: extracted)
-            let found = try Archive.findApp(bundleID: app.bundleIdentifier, in: [extracted])
-            return try installApp(found, replacing: app, source: source.definition, notNewerThan: limit)
+            let maxExtracted = Archive.maxExtractedBytes(maximumDownloadSizeMB: config.maximumDownloadSizeMB)
+            if isRoot, let helper = helperExecutable, let nobody = TargetUser.lookup(name: "nobody") {
+                let extractRoot = try Self.makeExtractDirectory()
+                defer {
+                    _ = chown(extractRoot.path, nobody.uid, nobody.gid)
+                    let removed = (try? Command.run(helper, ["_remove", extractRoot.path, "--uid", String(nobody.uid)],
+                                                    timeout: Self.removeTimeout))
+                        .map { $0.status == 0 && !$0.timedOut } ?? false
+                    if !removed {
+                        _ = chown(extractRoot.path, 0, 0)
+                        try? FileManager.default.removeItem(at: extractRoot)
+                    }
+                }
+                let archive = extractRoot.appendingPathComponent("archive")
+                let extracted = extractRoot.appendingPathComponent("extracted", isDirectory: true)
+                try FileManager.default.moveItem(at: download, to: archive)
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                guard chmod(archive.path, 0o400) == 0,
+                      chown(archive.path, nobody.uid, nobody.gid) == 0,
+                      chown(extracted.path, nobody.uid, nobody.gid) == 0,
+                      chown(extractRoot.path, nobody.uid, nobody.gid) == 0 else {
+                    throw BarkeepError(.installFailed, "Cannot prepare extraction folder: \(String(cString: strerror(errno)))")
+                }
+                let result = try Command.run(helper, ["_extract", archive.path, extracted.path,
+                                                      "--kind", kind.rawValue, "--uid", String(nobody.uid),
+                                                      "--max-bytes", String(maxExtracted)],
+                                             timeout: Archive.extractTimeout)
+                guard result.status == 0, !result.timedOut else {
+                    let detail = result.timedOut ? "timed out" : result.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw BarkeepError(.archiveError, "Cannot extract \(app.name): \(detail)")
+                }
+                guard chown(extractRoot.path, 0, 0) == 0, chmod(extractRoot.path, 0o700) == 0 else {
+                    throw BarkeepError(.installFailed, "Cannot reclaim extraction folder: \(String(cString: strerror(errno)))")
+                }
+                let found = try Archive.findApp(bundleID: app.bundleIdentifier, in: [extracted])
+                return try installApp(found, replacing: app, source: source.definition, notNewerThan: limit)
+            } else {
+                let extracted = work.appendingPathComponent("extracted")
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                try Archive.extract(download, kind: kind, into: extracted, maxBytes: maxExtracted)
+                let found = try Archive.findApp(bundleID: app.bundleIdentifier, in: [extracted])
+                return try installApp(found, replacing: app, source: source.definition, notNewerThan: limit)
+            }
         }
     }
 
@@ -123,7 +161,7 @@ public final class AppUpdater {
         }
     }
 
-    func verifyDownload(_ file: URL, update: AvailableUpdate, app: InstalledApp) throws {
+    func verifyDownload(_ file: URL, update: AvailableUpdate, app: InstalledApp, source: AppSourceDefinition) throws {
         let digests = try Archive.digests(of: file)
         var verified: [String] = []
         if let expected = update.sha256 {
@@ -139,7 +177,7 @@ public final class AppUpdater {
             verified.append("SHA-512")
         }
         // Like Sparkle itself: an app that has an EdDSA key only accepts updates signed with it.
-        if let key = app.metadata.sparklePublicEDKey, !key.isEmpty, update.build != nil {
+        if let key = app.metadata.sparklePublicEDKey, !key.isEmpty, source.kind == .sparkle {
             guard let signature = update.edSignature else {
                 throw BarkeepError(.checksumMismatch, "The appcast has no EdDSA signature for \(app.name) \(update.displayVersion), but the app requires one")
             }
@@ -258,6 +296,15 @@ public final class AppUpdater {
         guard config.isTeamAllowed(team) else { throw BarkeepError(.teamMismatch, "Team \(team) is not in AllowedTeamIdentifiers") }
         if config.requireGatekeeperAssessment { try Gatekeeper.assess(package, type: "install", log: log) }
 
+        if let pkgVersion = try Self.packageBundleVersion(of: package, bundleID: app.bundleIdentifier) {
+            guard AppBundle.compareVersions(short: (pkgVersion.short, app.shortVersion), build: (pkgVersion.build, app.buildVersion)) == .orderedDescending else {
+                throw BarkeepError(.notNewer, "The package for \(app.name) contains \(AppBundle.displayVersion(short: pkgVersion.short, build: pkgVersion.build)), which is not newer than \(app.displayVersion)")
+            }
+            if pinned, update.compare(toShort: pkgVersion.short, build: pkgVersion.build) == .orderedAscending {
+                throw BarkeepError(.archiveError, "The package for \(app.name) \(update.displayVersion) holds \(AppBundle.displayVersion(short: pkgVersion.short, build: pkgVersion.build)), a newer release that has not finished its cooling-off period")
+            }
+        }
+
         let lease = try? UpdateLease.acquire(for: app, directory: leaseDirectory, privateTo: leaseReader(app))
         defer { lease?.release(directory: leaseDirectory) }
         let pids = RunningProcesses.pids(inside: app.url)
@@ -271,9 +318,14 @@ public final class AppUpdater {
             throw BarkeepError(.installFailed, "installer could not install the update of \(app.name): \(result.timedOut ? "timed out" : detail)")
         }
         // The package has run; check that what it left is still the same app, and newer.
-        let after = try InstalledApp.inspect(app.url)
-        let sameApp = app.designatedRequirement.map { CodeSignature.satisfies(app.url, requirement: $0) }
-            ?? (CodeSignature.claimedIdentity(of: app.url).teamID == expected)
+        let after = try InstalledApp.inspect(app.url, deep: true)
+        let sameApp: Bool
+        if let requirement = app.designatedRequirement {
+            sameApp = CodeSignature.satisfies(app.url, requirement: requirement)
+        } else {
+            sameApp = after.signing?.teamID?.caseInsensitiveCompare(expected) == .orderedSame
+                && (config.allowUnverifiedSignatures || after.signing?.isAdHoc == false)
+        }
         guard after.bundleIdentifier == app.bundleIdentifier, sameApp else {
             throw BarkeepError(.teamMismatch, "After installing its package, \(app.name) is not signed like the copy it replaced")
         }
@@ -287,6 +339,68 @@ public final class AppUpdater {
         return after.displayVersion
     }
 
+    /// Reads the version of `bundleID` declared inside a flat package's `PackageInfo` files,
+    /// before running `installer`. Returns nil if the package doesn't list a matching version.
+    static func packageBundleVersion(of package: URL, bundleID: String) throws -> (short: String?, build: String?)? {
+        let directory = try makePrivateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let expanded = directory.appendingPathComponent("expanded")
+        let result = try Command.run("/usr/sbin/pkgutil", ["--expand", package.path, expanded.path], timeout: 300)
+        guard result.status == 0, !result.timedOut else {
+            throw BarkeepError(.archiveError, "Cannot expand \(package.lastPathComponent): \(result.timedOut ? "timed out" : result.stderrString.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        var candidates = [expanded.appendingPathComponent("PackageInfo")]
+        let entries = (try? FileManager.default.contentsOfDirectory(at: expanded, includingPropertiesForKeys: nil)) ?? []
+        candidates += entries.sorted { $0.path < $1.path }.map { $0.appendingPathComponent("PackageInfo") }
+        var best: (short: String?, build: String?)?
+        for candidate in candidates {
+            var st = stat()
+            guard lstat(candidate.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size <= AppBundle.maxInfoPlistSize,
+                  let data = FileManager.default.contents(atPath: candidate.path),
+                  let version = packageBundleVersion(fromPackageInfo: data, bundleID: bundleID) else { continue }
+            if let current = best {
+                if AppBundle.compareVersions(short: (version.short, current.short), build: (version.build, current.build)) == .orderedDescending {
+                    best = version
+                }
+            } else {
+                best = version
+            }
+        }
+        return best
+    }
+
+    /// Extracts the declared version of `bundleID` from a `PackageInfo` XML document.
+    static func packageBundleVersion(fromPackageInfo data: Data, bundleID: String) -> (short: String?, build: String?)? {
+        guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
+              let root = document.rootElement(), root.name == "pkg-info" else { return nil }
+        var best: (short: String?, build: String?)?
+        if let nodes = try? document.nodes(forXPath: "//bundle") {
+            for case let element as XMLElement in nodes {
+                guard let id = element.attribute(forName: "id")?.stringValue,
+                      id.caseInsensitiveCompare(bundleID) == .orderedSame else { continue }
+                let short = element.attribute(forName: "CFBundleShortVersionString")?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+                let build = element.attribute(forName: "CFBundleVersion")?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+                guard short != nil || build != nil else { continue }
+                let candidate = (short: short, build: build)
+                if let current = best {
+                    if AppBundle.compareVersions(short: (candidate.short, current.short), build: (candidate.build, current.build)) == .orderedDescending {
+                        best = candidate
+                    }
+                } else {
+                    best = candidate
+                }
+            }
+        }
+        if let best { return best }
+        if let identifier = root.attribute(forName: "identifier")?.stringValue,
+           identifier.caseInsensitiveCompare(bundleID) == .orderedSame,
+           let version = root.attribute(forName: "version")?.stringValue, !version.isEmpty {
+            return (short: version, build: nil)
+        }
+        return nil
+    }
+
     // MARK: Filesystem
 
     static func makePrivateDirectory() throws -> URL {
@@ -295,6 +409,17 @@ public final class AppUpdater {
             throw BarkeepError(.installFailed, "Cannot create a download folder: \(String(cString: strerror(errno)))")
         }
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
+
+    /// A private folder in `/private/tmp` so an unprivileged `nobody` helper can traverse into it.
+    static func makeExtractDirectory() throws -> URL {
+        var template = Array("/private/tmp/barkeep-extract.XXXXXX".utf8CString)
+        guard let path = template.withUnsafeMutableBufferPointer({ mkdtemp($0.baseAddress) }) else {
+            throw BarkeepError(.installFailed, "Cannot create an extraction folder: \(String(cString: strerror(errno)))")
+        }
+        let url = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        chmod(url.path, 0o700)
+        return url
     }
 
     /// A private folder on the same volume as `parent`, so the final rename is atomic. As root it
@@ -388,10 +513,10 @@ public final class AppUpdater {
 
     func registerWithLaunchServices(_ app: URL) {
         guard registersWithLaunchServices else { return }
-        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-        if isRoot, let user = TargetUser.consoleUser() {
-            _ = try? Command.run("/bin/launchctl", ["asuser", String(user.uid), "/usr/bin/sudo", "-n", "-u", user.name, lsregister, "-f", app.path], timeout: 60)
+        if isRoot, let user = TargetUser.consoleUser(), let helper = helperExecutable {
+            _ = try? Command.run("/bin/launchctl", ["asuser", String(user.uid), helper, "_lsregister", app.path, "--uid", String(user.uid)], timeout: 60)
         } else {
+            let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
             _ = try? Command.run(lsregister, ["-f", app.path], timeout: 60)
         }
     }

@@ -85,6 +85,42 @@ final class FeedTests: XCTestCase {
         XCTAssertNotNil(items[4].date, "ISO 8601 pubDate")
     }
 
+    func testSparkleAppcastIgnoresExternalEntities() throws {
+        let fixtures = try Fixtures()
+        let secret = try fixtures.write("TOPSECRET_XXE_MARKER", to: "secret.txt")
+        let xxe = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <!DOCTYPE rss [
+          <!ENTITY xxe SYSTEM "\(secret.absoluteString)">
+        ]>
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+          <channel>
+            <item>
+              <title>&xxe;</title>
+              <sparkle:version>200</sparkle:version>
+              <sparkle:shortVersionString>2.0</sparkle:shortVersionString>
+              <enclosure url="https://example.com/App-2.0.zip" length="1234"/>
+            </item>
+          </channel>
+        </rss>
+        """
+        let items = try SparkleAppcast.parse(Data(xxe.utf8))
+        XCTAssertEqual(items.count, 1)
+        XCTAssertFalse(items[0].title?.contains("TOPSECRET_XXE_MARKER") == true, "external entity must not be expanded")
+    }
+
+    func testCacheKeysAndFeedDeduplication() {
+        let a = app(short: "1.0", build: "1")
+        let b = app(short: "1.0", build: "1")
+        let gh = AppSourceDefinition(bundleIdentifier: "x", kind: .gitHub, repository: "Owner/Repo")
+        let ghLower = AppSourceDefinition(bundleIdentifier: "x", kind: .gitHub, repository: "owner/repo")
+        XCTAssertEqual(UpdateFinder.cacheKey(for: a, source: gh), UpdateFinder.cacheKey(for: b, source: ghLower))
+        let vendor = AppSourceDefinition(bundleIdentifier: "x", kind: .vendor)
+        XCTAssertNil(UpdateFinder.cacheKey(for: a, source: vendor))
+        let sparkle = AppSourceDefinition(bundleIdentifier: "x", kind: .sparkle, feedURL: "https://example.com/appcast.xml")
+        XCTAssertEqual(UpdateFinder.cacheKey(for: a, source: sparkle), "sparkle:https://example.com/appcast.xml")
+    }
+
     func testSparkleFinderPicksNewestUsableItem() throws {
         let fixtures = try Fixtures()
         let feed = try fixtures.write(Self.appcast, to: "appcast.xml")

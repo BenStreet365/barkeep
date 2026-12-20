@@ -120,11 +120,24 @@ final class Agent: NSObject, UNUserNotificationCenterDelegate {
     private func notifyIfNeeded(_ record: AppRecord, state: State) {
         guard let available = record.available, !running(record).isEmpty else { return }
         let now = Date()
-        let version = available.displayVersion
+        let target = record.selected ?? available
+        let version = target.displayVersion
         let name = record.app.displayName
+        let relaunch = state.relaunchAfterUpdate ?? model.configuration.relaunchAfterUpdate
+        let forceQuit = record.forceQuit ?? state.forceQuitAtDeadline ?? model.configuration.forceQuitAtDeadline
         if record.status == .closingSoon, let closeAt = record.closeAt, closeAt > now {
+            let reopen = relaunch ? ", then open again" : ""
+            let warn = forceQuit ? " Unsaved work may be lost." : ""
             notifyOnce("\(record.app.path)|\(version)|closing", title: "\(name) will close at \(closeAt.formatted(date: .omitted, time: .shortened))",
-                       body: "Save your work. \(name) will close to install version \(version), then open again.", path: record.app.path)
+                       body: "Save your work. \(name) will close to install version \(version)\(reopen).\(warn)", path: record.app.path)
+            if let deadline = record.deadline, closeAt.timeIntervalSince(deadline) >= 10 * 60,
+               closeAt.timeIntervalSince(now) <= 5 * 60 {
+                let mins = max(1, Int(ceil(closeAt.timeIntervalSince(now) / 60)))
+                notifyOnce("\(record.app.path)|\(version)|closing-final",
+                           title: "\(name) closes in \(mins) minute\(mins == 1 ? "" : "s")",
+                           body: "Save your work now. \(name) is about to close to install version \(version)\(reopen).\(warn)",
+                           path: record.app.path)
+            }
         } else if record.status == .waitingForQuit, let deadline = record.deadline,
                   deadline.timeIntervalSince(now) <= TimeInterval(state.notifyBeforeDeadlineHours) * 3600 {
             notifyOnce("\(record.app.path)|\(version)|deadline", title: "An update for \(name) is waiting",

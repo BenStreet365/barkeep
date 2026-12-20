@@ -28,7 +28,7 @@ public enum SparkleAppcast {
         let document: XMLDocument
         do {
             // No external entities or DTDs: the feed comes from the network.
-            document = try XMLDocument(data: data, options: [.nodePreserveCDATA])
+            document = try XMLDocument(data: data, options: [.nodePreserveCDATA, .nodeLoadExternalEntitiesNever])
         } catch {
             throw BarkeepError(.feedError, "The appcast is not valid XML: \(error.localizedDescription)")
         }

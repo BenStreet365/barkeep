@@ -124,12 +124,72 @@ public struct UpdateFinder: Sendable {
         return try HTTPClient.get(url, maxBytes: Self.feedLimit, headers: headers, allowFile: config.allowFileURLs)
     }
 
+    func getConditional(_ raw: String, headers: [String: String] = [:], etag: String?) throws -> (Data?, HTTPURLResponse?) {
+        guard let url = URL(string: raw) else { throw BarkeepError(.feedError, "\(raw) is not a URL") }
+        var reqHeaders = headers
+        if let etag, !etag.isEmpty { reqHeaders["If-None-Match"] = etag }
+        let accepting: Set<Int> = (etag?.isEmpty == false) ? [200, 304] : [200]
+        let (data, response) = try HTTPClient.get(url, maxBytes: Self.feedLimit, headers: reqHeaders,
+                                                  accepting: accepting, allowFile: config.allowFileURLs)
+        if response?.statusCode == 304 { return (nil, response) }
+        return (data, response)
+    }
+
+    /// A stable key identifying the feed query for ETag caching and per-cycle deduplication.
+    public static func cacheKey(for app: InstalledApp, source: AppSourceDefinition) -> String? {
+        switch source.kind {
+        case .gitHub:
+            return "github:\((source.repository ?? "").lowercased()):\(source.assetPattern ?? "")"
+        case .electronBuilder:
+            if let repo = source.repository {
+                return "eb-gh:\(repo.lowercased()):\(source.channel ?? "latest"):\(source.assetPattern ?? "")"
+            }
+            return "eb:\(source.feedURL ?? ""):\(source.channel ?? "latest"):\(source.assetPattern ?? "")"
+        case .sparkle:
+            return "sparkle:\(source.feedURL ?? "")"
+        case .json:
+            return "json:\(source.feedURL ?? ""):\(source.versionPath ?? source.versionPattern ?? ""):\(source.downloadURL ?? source.downloadPath ?? "")"
+        case .squirrel:
+            return "squirrel:\(source.feedURL ?? ""):\(source.channel ?? "stable"):\(app.metadata.architectures == ["x86_64"] ? "x64" : "arm64")"
+        case .appStore:
+            return "mas:\(app.bundleIdentifier.lowercased())"
+        case .vendor, .none:
+            return nil
+        }
+    }
+
     /// Every release the source offers now, oldest first, so the last is the newest. Most feeds
     /// only name their newest; a Sparkle appcast can list earlier ones too, each with its own
     /// date, download and signature.
     public func releases(for app: InstalledApp, source: AppSourceDefinition) throws -> [AvailableUpdate] {
-        if source.kind == .sparkle { return try sparkleReleases(app, source) }
-        return try latest(for: app, source: source).map { [$0] } ?? []
+        try fetchReleases(for: app, source: source, cached: nil).releases
+    }
+
+    /// Fetches releases using an optional cached ETag entry; returns the releases and updated cache entry (if any).
+    public func fetchReleases(for app: InstalledApp, source: AppSourceDefinition,
+                              cached: FeedCacheEntry?) throws -> (releases: [AvailableUpdate], cache: FeedCacheEntry?) {
+        switch source.kind {
+        case .sparkle:
+            let (data, response) = try getConditional(source.feedURL ?? "", etag: cached?.etag)
+            guard let data else { return (cached?.releases ?? [], cached) }
+            let updates = try parseSparkleReleases(data, source: source)
+            let entry = response?.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : FeedCacheEntry(etag: $0, releases: updates) }
+            return (updates, entry)
+        case .gitHub:
+            return try gitHubCached(app, source, cached: cached)
+        case .electronBuilder:
+            return try electronBuilderCached(app, source, cached: cached)
+        case .json:
+            let (data, response) = try getConditional(source.feedURL ?? "", etag: cached?.etag)
+            guard let data else { return (cached?.releases ?? [], cached) }
+            let update = try parseJSON(data, source: source)
+            let updates = update.map { [$0] } ?? []
+            let entry = response?.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : FeedCacheEntry(etag: $0, releases: updates) }
+            return (updates, entry)
+        case .squirrel, .appStore, .vendor, .none:
+            let updates = try latest(for: app, source: source).map { [$0] } ?? []
+            return (updates, nil)
+        }
     }
 
     public func latest(for app: InstalledApp, source: AppSourceDefinition) throws -> AvailableUpdate? {
@@ -151,6 +211,10 @@ public struct UpdateFinder: Sendable {
 
     func sparkleReleases(_ app: InstalledApp, _ source: AppSourceDefinition) throws -> [AvailableUpdate] {
         let (data, _) = try get(source.feedURL ?? "")
+        return try parseSparkleReleases(data, source: source)
+    }
+
+    func parseSparkleReleases(_ data: Data, source: AppSourceDefinition) throws -> [AvailableUpdate] {
         let items = try SparkleAppcast.parse(data)
         let usable = items.filter { item in
             !item.informational && item.channel == nil && item.isForMac
@@ -191,12 +255,20 @@ public struct UpdateFinder: Sendable {
     // MARK: electron-builder
 
     func electronBuilder(_ app: InstalledApp, _ source: AppSourceDefinition) throws -> AvailableUpdate? {
+        try electronBuilderCached(app, source, cached: nil).releases.last
+    }
+
+    func electronBuilderCached(_ app: InstalledApp, _ source: AppSourceDefinition,
+                               cached: FeedCacheEntry?) throws -> (releases: [AvailableUpdate], cache: FeedCacheEntry?) {
         let channel = (source.channel ?? "latest") + "-mac.yml"
         let yml: String
         var resolve: (String) -> String?
         var published: Date?
+        var etag: String?
         if let repository = source.repository {
-            let release = try latestGitHubRelease(repository)
+            let (release, responseETag) = try latestGitHubReleaseConditional(repository, etag: cached?.etag)
+            guard let release else { return (cached?.releases ?? [], cached) }
+            etag = responseETag
             published = release.publishedAt
             guard let asset = release.assets.first(where: { $0.name == channel }) else {
                 throw BarkeepError(.feedError, "The newest release of \(repository) has no \(channel)")
@@ -205,7 +277,10 @@ public struct UpdateFinder: Sendable {
             resolve = { name in release.assets.first { $0.name == name }?.browserDownloadUrl }
         } else {
             let base = (source.feedURL ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            yml = String(decoding: try get("\(base)/\(channel)").0, as: UTF8.self)
+            let (data, response) = try getConditional("\(base)/\(channel)", etag: cached?.etag)
+            guard let data else { return (cached?.releases ?? [], cached) }
+            etag = response?.value(forHTTPHeaderField: "ETag")
+            yml = String(decoding: data, as: UTF8.self)
             resolve = { name in name.hasPrefix("https://") ? name : "\(base)/\(name)" }
         }
         let top = SimpleYAML.parseFlat(yml)
@@ -219,7 +294,9 @@ public struct UpdateFinder: Sendable {
                                      releaseDate: top["releaseDate"].flatMap(DateParsing.parse) ?? published)
         update.sha512 = file["sha512"]
         update.size = file["size"].flatMap { Int64($0) }
-        return update
+        let updates = [update]
+        let entry = etag.flatMap { $0.isEmpty ? nil : FeedCacheEntry(etag: $0, releases: updates) }
+        return (updates, entry)
     }
 
     /// Prefers an arm64 zip, then a universal zip, then the same as dmg. x64-only files are skipped.
@@ -319,22 +396,40 @@ public struct UpdateFinder: Sendable {
     }
 
     func latestGitHubRelease(_ repository: String) throws -> GitHubRelease {
-        let (data, _) = try get("https://api.github.com/repos/\(repository)/releases/latest",
-                                headers: ["Accept": "application/vnd.github+json"])
+        guard let release = try latestGitHubReleaseConditional(repository, etag: nil).0 else {
+            throw BarkeepError(.feedError, "Unexpected empty response for \(repository)")
+        }
+        return release
+    }
+
+    func latestGitHubReleaseConditional(_ repository: String, etag: String?) throws -> (GitHubRelease?, String?) {
+        let (data, response) = try getConditional("https://api.github.com/repos/\(repository)/releases/latest",
+                                                  headers: ["Accept": "application/vnd.github+json"], etag: etag)
+        guard let data else { return (nil, etag) }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .iso8601
         do {
-            return try decoder.decode(GitHubRelease.self, from: data)
+            let release = try decoder.decode(GitHubRelease.self, from: data)
+            return (release, response?.value(forHTTPHeaderField: "ETag"))
         } catch {
             throw BarkeepError(.feedError, "Cannot read the newest release of \(repository): \(error.localizedDescription)")
         }
     }
 
     func gitHub(_ app: InstalledApp, _ source: AppSourceDefinition) throws -> AvailableUpdate? {
+        try gitHubCached(app, source, cached: nil).releases.last
+    }
+
+    func gitHubCached(_ app: InstalledApp, _ source: AppSourceDefinition,
+                      cached: FeedCacheEntry?) throws -> (releases: [AvailableUpdate], cache: FeedCacheEntry?) {
         let repository = source.repository ?? ""
-        let release = try latestGitHubRelease(repository)
-        guard !release.draft, !release.prerelease else { return nil }
+        let (release, etag) = try latestGitHubReleaseConditional(repository, etag: cached?.etag)
+        guard let release else { return (cached?.releases ?? [], cached) }
+        guard !release.draft, !release.prerelease else {
+            let entry = etag.flatMap { $0.isEmpty ? nil : FeedCacheEntry(etag: $0, releases: []) }
+            return ([], entry)
+        }
         guard let asset = Self.pickGitHubAsset(release.assets, pattern: source.assetPattern) else {
             throw BarkeepError(.feedError, "The newest release of \(repository) has no Mac download\(source.assetPattern.map { " matching \($0)" } ?? "")")
         }
@@ -342,7 +437,9 @@ public struct UpdateFinder: Sendable {
                                      releaseDate: release.publishedAt)
         update.size = asset.size
         if let digest = asset.digest, digest.hasPrefix("sha256:") { update.sha256 = String(digest.dropFirst(7)).lowercased() }
-        return update
+        let updates = [update]
+        let entry = etag.flatMap { $0.isEmpty ? nil : FeedCacheEntry(etag: $0, releases: updates) }
+        return (updates, entry)
     }
 
     static func pickGitHubAsset(_ assets: [GitHubRelease.Asset], pattern: String?) -> GitHubRelease.Asset? {
@@ -370,6 +467,10 @@ public struct UpdateFinder: Sendable {
 
     func json(_ app: InstalledApp, _ source: AppSourceDefinition) throws -> AvailableUpdate? {
         let (data, _) = try get(source.feedURL ?? "")
+        return try parseJSON(data, source: source)
+    }
+
+    func parseJSON(_ data: Data, source: AppSourceDefinition) throws -> AvailableUpdate? {
         var version: String?
         var date: Date?
         let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])

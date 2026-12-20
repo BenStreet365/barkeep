@@ -44,7 +44,14 @@ public struct AppScanner {
     }
 
     func defaultHomes() -> [URL] {
-        if isRoot { return ((try? TargetUser.localAccounts()) ?? []).map(\.home) }
+        if isRoot {
+            var result = ((try? TargetUser.localAccounts()) ?? []).map(\.home)
+            if let console = TargetUser.consoleUser(),
+               !result.contains(where: { $0.standardizedFileURL.path == console.home.standardizedFileURL.path }) {
+                result.append(console.home)
+            }
+            return result
+        }
         return [FileManager.default.homeDirectoryForCurrentUser]
     }
 

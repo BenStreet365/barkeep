@@ -121,8 +121,14 @@ public struct Configuration: Sendable, Equatable, Codable {
 
     // MARK: Matching
 
+    /// The overrides for `bundleID`, matching exact first then case-insensitively.
+    public func overrides(for bundleID: String) -> AppOverrides? {
+        if let exact = appSettings[bundleID] { return exact }
+        return appSettings.first { $0.key.caseInsensitiveCompare(bundleID) == .orderedSame }?.value
+    }
+
     public func isExcluded(_ bundleID: String) -> Bool {
-        if appSettings[bundleID]?.excluded == true { return true }
+        if overrides(for: bundleID)?.excluded == true { return true }
         if Self.matches(bundleID, excludedBundleIdentifiers) { return true }
         if !includedBundleIdentifiers.isEmpty, !Self.matches(bundleID, includedBundleIdentifiers) { return true }
         return false
@@ -147,7 +153,7 @@ public struct Configuration: Sendable, Equatable, Codable {
 
     /// The timing settings for one app, with its `AppSettings` entry applied.
     public func timing(for bundleID: String) -> UpdateTiming {
-        let o = appSettings[bundleID]
+        let o = overrides(for: bundleID)
         return UpdateTiming(coolingOffHours: o?.coolingOffHours ?? coolingOffHours,
                             deadlineDays: o?.deadlineDays ?? deadlineDays,
                             deadlineBasis: o?.deadlineBasis ?? deadlineBasis,
@@ -194,13 +200,31 @@ public struct Configuration: Sendable, Equatable, Codable {
         // AppSettings entries
         public static let excluded = "Excluded"
         public static let enforceDeadline = "EnforceDeadline"
+
+        public static let allKnown: Set<String> = [
+            excludedBundleIdentifiers, includedBundleIdentifiers, scanPaths, allowedTeamIdentifiers,
+            appSources, appSettings, coolingOffHours, deadlineDays, deadlineBasis, enforceDeadlines,
+            deadlineGraceMinutes, forceQuitAtDeadline, relaunchAfterUpdate, checkIntervalMinutes,
+            requireGatekeeperAssessment, allowPackageInstallers, maximumDownloadSizeMB,
+            allowUnverifiedSignatures, allowFileURLs, notifyUsers, notifyBeforeDeadlineHours,
+            allowUserInitiatedUpdates, showInMenuBar, openAtLogin, automaticSelfUpdates,
+            selfUpdateDeferralDays, logFilePath,
+        ]
+
+        public static let appSettingKeys: Set<String> = [
+            excluded, coolingOffHours, deadlineDays, deadlineBasis, enforceDeadline, forceQuitAtDeadline,
+        ]
     }
 
-    /// Applies keys from a preferences dictionary. Unknown keys are ignored; keys with the wrong
-    /// type or out of range are reported in the returned warnings and ignored or clamped.
+    /// Applies keys from a preferences dictionary. Unknown keys are warned about and ignored; keys
+    /// with the wrong type or out of range are reported in the returned warnings and ignored or clamped.
     @discardableResult
     public mutating func apply(_ dict: [String: Any], source: String) -> [String] {
         var reader = PlistReader(dict: dict, source: source)
+
+        for key in dict.keys.sorted() where !Key.allKnown.contains(key) && !key.hasPrefix("Payload") {
+            reader.warn("Unknown key \(key)")
+        }
 
         reader.bool(Key.requireGatekeeperAssessment, &requireGatekeeperAssessment)
         reader.bool(Key.allowPackageInstallers, &allowPackageInstallers)
@@ -237,6 +261,9 @@ public struct Configuration: Sendable, Equatable, Codable {
         if let value = dict[Key.appSources] {
             if let entries = value as? [[String: Any]] {
                 appSources = entries.enumerated().compactMap { index, entry in
+                    for key in entry.keys.sorted() where !AppSourceDefinition.Key.allKnown.contains(key) {
+                        reader.warn("\(Key.appSources)[\(index)]: unknown key \(key)")
+                    }
                     do {
                         return try AppSourceDefinition(plist: entry)
                     } catch {
@@ -258,6 +285,9 @@ public struct Configuration: Sendable, Equatable, Codable {
                         continue
                     }
                     var sub = PlistReader(dict: entry, source: "\(source): \(Key.appSettings).\(bundleID)")
+                    for key in entry.keys.sorted() where !Key.appSettingKeys.contains(key) {
+                        sub.warn("Unknown key \(key)")
+                    }
                     var o = AppOverrides()
                     o.excluded = sub.optionalBool(Key.excluded)
                     o.enforceDeadline = sub.optionalBool(Key.enforceDeadline)

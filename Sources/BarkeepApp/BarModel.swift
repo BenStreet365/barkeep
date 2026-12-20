@@ -9,12 +9,14 @@ import Observation
 @MainActor @Observable
 final class BarModel {
     private(set) var state: State?
+    private(set) var selfUpdateState: SelfUpdateState?
     private(set) var configuration = Configuration()
     private(set) var configurationWarnings: [String] = []
     /// Shown under the toolbar while a request runs, and after it only if it failed. A successful
     /// answer ("2 updates found") would repeat the summary and go stale as the state moves on.
     var banner: String?
     private(set) var checking = false
+    private(set) var checkingSelfUpdate = false
     /// Paths being updated at the user's request.
     private(set) var updating: Set<String> = []
     /// Called after every reload, for the agent's duties.
@@ -33,17 +35,47 @@ final class BarModel {
 
     var apps: [AppRecord] { state?.apps ?? [] }
     var waiting: [AppRecord] { apps.filter { $0.available != nil && $0.status != .managedElsewhere } }
-    var attention: [AppRecord] { apps.filter { [.closingSoon, .waitingForQuit, .failed].contains($0.status) } }
+    var actionable: [AppRecord] { apps.filter { [.closingSoon, .waitingForQuit, .failed].contains($0.status) } }
+    var attention: [AppRecord] { actionable }
+    var readyToUpdate: [AppRecord] { apps.filter { $0.available != nil && ![.coolingOff, .installing, .managedElsewhere].contains($0.status) } }
+    var popoverApps: [AppRecord] {
+        func priority(_ status: AppStatus) -> Int {
+            switch status {
+            case .closingSoon: 0
+            case .waitingForQuit: 1
+            case .failed: 2
+            case .installing: 3
+            case .coolingOff: 4
+            default: 5
+            }
+        }
+        return apps.filter { ($0.available != nil && $0.status != .managedElsewhere) || $0.status == .failed }
+            .sorted {
+                let p0 = priority($0.status), p1 = priority($1.status)
+                if p0 != p1 { return p0 < p1 }
+                return $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending
+            }
+    }
     var userUpdatesAllowed: Bool { state?.allowUserInitiatedUpdates ?? configuration.allowUserInitiatedUpdates }
+    var selfUpdateReport: SelfUpdateReport? { state?.selfUpdate ?? selfUpdateState?.lastReport }
 
     var summary: String {
         guard let state else { return "Barkeep's service hasn't reported yet" }
         let monitored = state.apps.filter { ![.excluded, .unsupported, .apple, .noSource].contains($0.status) }.count
-        switch waiting.count {
-        case 0: return "All \(monitored) monitored apps are up to date"
-        case 1: return "1 update waiting"
-        default: return "\(waiting.count) updates waiting"
+        let installing = apps.filter { $0.status == .installing }.count
+        let ready = readyToUpdate.count
+        let failedOnly = apps.filter { $0.status == .failed && $0.available == nil }.count
+        let cooling = waiting.filter { $0.status == .coolingOff }.count
+        if installing > 0 {
+            return "Installing \(installing) update\(installing == 1 ? "" : "s")…"
+        } else if ready > 0 {
+            return "\(ready) update\(ready == 1 ? "" : "s") ready"
+        } else if failedOnly > 0 {
+            return "\(failedOnly) update problem\(failedOnly == 1 ? "" : "s")"
+        } else if cooling > 0 {
+            return "\(cooling) update\(cooling == 1 ? "" : "s") cooling off"
         }
+        return "All \(monitored) monitored apps are up to date"
     }
 
     func reload() {
@@ -57,6 +89,7 @@ final class BarModel {
         let (config, warnings) = ConfigurationLoader().load()
         configuration = config
         configurationWarnings = warnings
+        selfUpdateState = SelfUpdateState.load()
         let fresh = State.loadForCurrentUser()
         guard fresh != state else { return }
         state = fresh
@@ -104,6 +137,74 @@ final class BarModel {
             await MainActor.run {
                 self.updating.remove(path)
                 self.banner = failure
+                self.reload()
+            }
+        }
+    }
+
+    /// Updates a list of ready apps one at a time, collecting any failures.
+    func updateAll(_ records: [AppRecord]) {
+        let targets = records.filter { !updating.contains($0.app.path) }
+        guard !targets.isEmpty else { return }
+        for record in targets { updating.insert(record.app.path) }
+        let items = targets.map { (path: $0.app.path, name: $0.app.displayName) }
+        Task.detached {
+            var failures: [String] = []
+            for (index, item) in items.enumerated() {
+                await MainActor.run {
+                    self.banner = "Updating \(item.name) (\(index + 1) of \(items.count))…"
+                }
+                if let failure = Self.failure(of: .updateNow(path: item.path)) {
+                    failures.append("\(item.name): \(failure)")
+                }
+                await MainActor.run {
+                    self.updating.remove(item.path)
+                    self.reload()
+                }
+            }
+            let summary = failures.isEmpty ? nil : failures.joined(separator: " · ")
+            await MainActor.run {
+                self.banner = summary
+            }
+        }
+    }
+
+    /// Asks the daemon to check whether a newer release of Barkeep itself is available.
+    func checkSelfUpdate(completion: @escaping @MainActor (SelfUpdateReport?, String?) -> Void) {
+        guard !checkingSelfUpdate else { return }
+        checkingSelfUpdate = true
+        Task.detached {
+            let result: (SelfUpdateReport?, String?)
+            do {
+                let reply = try DaemonClient.send(.selfUpdate(checkOnly: true))
+                result = (reply.selfUpdate, reply.ok ? nil : reply.message)
+            } catch {
+                result = (nil, "\(error)")
+            }
+            await MainActor.run {
+                self.checkingSelfUpdate = false
+                self.reload()
+                completion(result.0, result.1)
+            }
+        }
+    }
+
+    /// Asks the daemon to install an available update to Barkeep itself and restart.
+    func installSelfUpdate() {
+        guard !checkingSelfUpdate else { return }
+        checkingSelfUpdate = true
+        banner = "Updating Barkeep…"
+        Task.detached {
+            let result: (Bool, String?)
+            do {
+                let reply = try DaemonClient.send(.selfUpdate(checkOnly: false))
+                result = (reply.ok, reply.ok ? nil : reply.message)
+            } catch {
+                result = (false, "\(error)")
+            }
+            await MainActor.run {
+                self.checkingSelfUpdate = false
+                self.banner = result.0 ? "Barkeep updated; restarting…" : result.1
                 self.reload()
             }
         }

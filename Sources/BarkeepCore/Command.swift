@@ -15,13 +15,15 @@ public enum Command {
     /// Runs an executable without a shell. stdin is /dev/null unless `input` is given, so a
     /// child process can never block waiting for an answer from the (non-existent) user.
     /// With `timeout`, the child is killed (SIGKILL) if it runs longer than that.
+    /// With `shouldAbort`, the watchdog checks it every 0.5s and kills the child if it returns true.
     @discardableResult
     public static func run(
         _ executable: String,
         _ arguments: [String],
         input: Data? = nil,
         environment: [String: String]? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) throws -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -52,13 +54,35 @@ public enum Command {
         // never finishes and the timeout never fires.
         let killed = Flag()
         let exited = DispatchSemaphore(value: 0)
-        if let timeout {
+        if timeout != nil || shouldAbort != nil {
             let pid = process.processIdentifier
+            let deadline = timeout.map { Date().addingTimeInterval($0) }
             // Stands down as soon as the child exits, before its PID can be reused.
             Thread {
-                if exited.wait(timeout: .now() + timeout) == .timedOut {
-                    killed.value = true
-                    kill(pid, SIGKILL)
+                while true {
+                    let waitInterval: TimeInterval
+                    if let deadline {
+                        let remaining = deadline.timeIntervalSinceNow
+                        if remaining <= 0 {
+                            killed.value = true
+                            kill(pid, SIGKILL)
+                            break
+                        }
+                        waitInterval = shouldAbort != nil ? min(0.5, remaining) : remaining
+                    } else {
+                        waitInterval = 0.5
+                    }
+                    if exited.wait(timeout: .now() + waitInterval) == .success { break }
+                    if let deadline, Date() >= deadline {
+                        killed.value = true
+                        kill(pid, SIGKILL)
+                        break
+                    }
+                    if shouldAbort?() == true {
+                        killed.value = true
+                        kill(pid, SIGKILL)
+                        break
+                    }
                 }
             }.start()
         }

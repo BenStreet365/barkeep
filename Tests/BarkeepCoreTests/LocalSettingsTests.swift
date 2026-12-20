@@ -75,6 +75,33 @@ final class LocalSettingsTests: XCTestCase {
         XCTAssertEqual(auth, Data([1, 2]))
         XCTAssertFalse(SettingsAuthorization.verify(Data([1, 2])), "not an authorization")
         XCTAssertFalse(SettingsAuthorization.verify(Data(count: 32)), "an empty external form holds nothing")
+
+        let selfReq = DaemonRequest.selfUpdate(checkOnly: true)
+        let decodedSelf = try JSONDecoder().decode(DaemonRequest.self, from: JSONEncoder().encode(selfReq))
+        guard case .selfUpdate(let checkOnly) = decodedSelf else { return XCTFail() }
+        XCTAssertTrue(checkOnly)
+
+        let report = SelfUpdateReport(action: .upToDate, message: "Up to date", currentVersion: "1.0.0")
+        let reply = DaemonReply(ok: true, message: "ok", selfUpdate: report, exitCode: ExitStatus.success.rawValue)
+        let decodedReply = try JSONDecoder().decode(DaemonReply.self, from: JSONEncoder().encode(reply))
+        XCTAssertEqual(decodedReply.selfUpdate, report)
+        XCTAssertEqual(decodedReply.exitCode, ExitStatus.success.rawValue)
+    }
+
+    func testDaemonDeniesUserInitiatedUpdatesWhenDisabled() {
+        var config = Configuration()
+        config.allowUserInitiatedUpdates = false
+        let fixedConfig = config
+        let daemon = Daemon(log: Fixtures.quietLog(), helperExecutable: nil, version: "1.0.0") { fixedConfig }
+        let checkReply = daemon.handle(.checkNow, from: 501)
+        XCTAssertFalse(checkReply.ok)
+        XCTAssertEqual(checkReply.exitCode, ExitStatus.notAuthorized.rawValue)
+        let updateReply = daemon.handle(.updateNow(path: "/Applications/Test.app"), from: 501)
+        XCTAssertFalse(updateReply.ok)
+        XCTAssertEqual(updateReply.exitCode, ExitStatus.notAuthorized.rawValue)
+        let selfReply = daemon.handle(.selfUpdate(checkOnly: false), from: 501)
+        XCTAssertFalse(selfReply.ok)
+        XCTAssertEqual(selfReply.exitCode, ExitStatus.notAuthorized.rawValue)
     }
 
     /// A real authorization that nobody entered a password for: what a process running as an

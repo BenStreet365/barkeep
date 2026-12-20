@@ -39,6 +39,8 @@ public final class Barkeeper {
     public var sealsState = geteuid() == 0
     /// The Mac's Gatekeeper setting, if the caller looked, saved for Barkeep.app to show.
     public var gatekeeperMode: Gatekeeper.Mode?
+    /// The latest self-update report, if the caller loaded it, saved into `State.json`.
+    public var selfUpdateReport: SelfUpdateReport?
     /// The saved state failed its seal and was not used, so the next one is saved whatever it holds.
     private var stateWasRejected = false
     /// For tests.
@@ -105,7 +107,10 @@ public final class Barkeeper {
         state.allowUserInitiatedUpdates = config.allowUserInitiatedUpdates
         state.showInMenuBar = config.showInMenuBar
         state.openAtLogin = config.openAtLogin
+        state.relaunchAfterUpdate = config.relaunchAfterUpdate
+        state.forceQuitAtDeadline = config.forceQuitAtDeadline
         if let gatekeeperMode { state.gatekeeper = gatekeeperMode }
+        if let selfUpdateReport { state.selfUpdate = selfUpdateReport }
 
         let previous = Dictionary(state.apps.map { ($0.app.path, $0) }, uniquingKeysWith: { a, _ in a })
         let apps: [InstalledApp]
@@ -123,8 +128,13 @@ public final class Barkeeper {
         // Records of apps outside `only` are kept as they were.
         var byPath = Dictionary(apps.map { ($0.path, previous[$0.path]) }, uniquingKeysWith: { a, _ in a })
         let carried = Dictionary(apps.filter(wanted).map { ($0.path, carryOver($0, previous: previous[$0.path])) }, uniquingKeysWith: { a, _ in a })
-        // Every feed that is due is asked first, several at a time. Installing stays one by one.
-        let feeds = fetchFeeds(for: Array(carried.values), options: options, now: start)
+        // Every feed that is due is asked first, several at a time, deduplicating shared feeds. Installing stays one by one.
+        let (feeds, updatedCache) = fetchFeeds(for: Array(carried.values), options: options, now: start, feedCache: state.feedCache ?? [:])
+        if !updatedCache.isEmpty {
+            var cache = state.feedCache ?? [:]
+            for (k, v) in updatedCache { cache[k] = v }
+            state.feedCache = cache
+        }
         for app in apps {
             guard wanted(app), var record = carried[app.path] else {
                 if let record = byPath[app.path] ?? nil { records.append(record) }
@@ -136,6 +146,14 @@ public final class Barkeeper {
             onProgress?()
         }
         state.apps = records.sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
+        if options.only == nil, let cache = state.feedCache, !cache.isEmpty {
+            let activeKeys = Set(state.apps.compactMap { record -> String? in
+                guard let def = record.source?.definition else { return nil }
+                return UpdateFinder.cacheKey(for: record.app, source: def)
+            })
+            let pruned = cache.filter { activeKeys.contains($0.key) }
+            state.feedCache = pruned.isEmpty ? nil : pruned
+        }
         if options.checkFeeds || state.lastCheck == nil || records.contains(where: { $0.lastChecked == start }) {
             state.lastCheck = start
         }
@@ -186,8 +204,10 @@ public final class Barkeeper {
             record.lastChecked = previous.lastChecked
             record.failures = previous.failures
             record.lastFailure = previous.lastFailure
+            record.lastExitCode = previous.lastExitCode
             record.lastAttempt = previous.lastAttempt
             record.quitRequestedAt = previous.quitRequestedAt
+            record.forceQuit = previous.forceQuit
         }
         return record
     }
@@ -204,22 +224,40 @@ public final class Barkeeper {
         return now.timeIntervalSince(last) >= wait
     }
 
-    /// Asks every feed that is due, a few at a time, and returns what each offered (by app path).
+    /// Asks every feed that is due, a few at a time, deduplicating shared feeds, and returns what
+    /// each offered (by app path) along with any updated ETag cache entries.
     /// Nothing here is acted on: `evaluate` does that, one app after another.
-    func fetchFeeds(for records: [AppRecord], options: CycleOptions, now: Date) -> [String: Result<[AvailableUpdate], Error>] {
-        var requests: [(app: InstalledApp, source: AppSourceDefinition)] = []
+    func fetchFeeds(for records: [AppRecord], options: CycleOptions, now: Date,
+                    feedCache: [String: FeedCacheEntry] = [:]) -> (results: [String: Result<[AvailableUpdate], Error>], cache: [String: FeedCacheEntry]) {
+        struct Group {
+            let key: String
+            let cacheKey: String?
+            let app: InstalledApp
+            let source: AppSourceDefinition
+            var paths: [String]
+        }
+        var groups: [Group] = []
+        var groupIndex: [String: Int] = [:]
         for record in records {
             let app = record.app
             guard !config.isExcluded(app.bundleIdentifier), !app.isApple,
                   let source = SourceResolver.resolve(app, config: config).0,
                   source.definition.kind != .none, source.definition.kind != .vendor,
                   feedIsDue(record, source: source, options: options, now: now) else { continue }
-            requests.append((app, source.definition))
+            let cacheKey = UpdateFinder.cacheKey(for: app, source: source.definition)
+            let dedupKey = cacheKey ?? app.path
+            if let existing = groupIndex[dedupKey] {
+                groups[existing].paths.append(app.path)
+            } else {
+                groupIndex[dedupKey] = groups.count
+                groups.append(Group(key: dedupKey, cacheKey: cacheKey, app: app, source: source.definition, paths: [app.path]))
+            }
         }
-        guard !requests.isEmpty else { return [:] }
-        let pending = requests
+        guard !groups.isEmpty else { return ([:], [:]) }
+        let pending = groups
         let finder = self.finder
         let results = Locked<[String: Result<[AvailableUpdate], Error>]>([:])
+        let newCache = Locked<[String: FeedCacheEntry]>([:])
         let next = Locked(0)
         let done = DispatchGroup()
         // Threads of their own, as in `Command`: each blocks on the network.
@@ -232,15 +270,28 @@ public final class Barkeeper {
                         return value
                     }
                     guard index < pending.count else { break }
-                    let request = pending[index]
-                    let result = Result { try finder.releases(for: request.app, source: request.source) }
-                    results.withValue { $0[request.app.path] = result }
+                    let group = pending[index]
+                    let cached = group.cacheKey.flatMap { feedCache[$0] }
+                    let fetched = Result { try finder.fetchReleases(for: group.app, source: group.source, cached: cached) }
+                    switch fetched {
+                    case .success(let (updates, entry)):
+                        results.withValue { dict in
+                            for path in group.paths { dict[path] = .success(updates) }
+                        }
+                        if let cacheKey = group.cacheKey, let entry {
+                            newCache.withValue { $0[cacheKey] = entry }
+                        }
+                    case .failure(let error):
+                        results.withValue { dict in
+                            for path in group.paths { dict[path] = .failure(error) }
+                        }
+                    }
                 }
                 done.leave()
             }.start()
         }
         done.wait()
-        return results.withValue { $0 }
+        return (results.withValue { $0 }, newCache.withValue { $0 })
     }
 
     /// Adds what the feed offers to the releases already known for the app, keeping when each was
@@ -259,6 +310,7 @@ public final class Barkeeper {
                 known[index].setAside = nil
                 known[index].failures = 0
                 known[index].lastFailure = nil
+                known[index].lastExitCode = nil
                 known[index].lastAttempt = nil
             }
             known[index].update = update
@@ -295,6 +347,7 @@ public final class Barkeeper {
             record.versionSeen = nil
             record.failures = 0
             record.lastFailure = nil
+            record.lastExitCode = nil
         }
         record.source = source
         if source.definition.kind == .none, source.origin == .catalog {
@@ -321,6 +374,7 @@ public final class Barkeeper {
                 record.feedFailures = (record.feedFailures ?? 0) + 1
                 // An update already known doesn't need the feed again to be installed.
                 guard record.available?.isNewer(than: app) == true else {
+                    record.lastExitCode = (error as? BarkeepError)?.status.rawValue ?? ExitStatus.feedError.rawValue
                     return set(&record, .failed, "Cannot check for updates to \(app.name): \(error)")
                 }
                 log.debug("Cannot check for updates to \(app.name) (\(error)); carrying on with the release already known")
@@ -335,6 +389,7 @@ public final class Barkeeper {
             record.versionSeen = nil
             record.failures = 0
             record.lastFailure = nil
+            record.lastExitCode = nil
             record.quitRequestedAt = nil
             let recently = record.lastUpdated.map { now.timeIntervalSince($0) < 24 * 3600 } ?? false
             let how = record.updatedBySelf == true ? "\(app.name) updated itself to \(app.displayVersion)" : "Updated \(app.name) to \(app.displayVersion)"
@@ -371,7 +426,9 @@ public final class Barkeeper {
         record.versionSeen = chosen.seen
         record.failures = chosen.failures
         record.lastFailure = chosen.lastFailure
+        record.lastExitCode = chosen.lastExitCode
         record.lastAttempt = chosen.lastAttempt
+        record.forceQuit = timing.forceQuit
 
         let pids = RunningProcesses.pids(inside: app.url)
         let requested = options.requestedPaths.contains(app.path)
@@ -467,6 +524,7 @@ public final class Barkeeper {
             record.versionSeen = nil
             record.failures = 0
             record.lastFailure = nil
+            record.lastExitCode = nil
             record.lastAttempt = nil
             record.quitRequestedAt = nil
             record.installableAfter = nil
@@ -480,10 +538,12 @@ public final class Barkeeper {
             log.error("Updating \(app.name) failed: \(outcome.message)")
             record.failures += 1
             record.lastFailure = outcome.message
+            record.lastExitCode = outcome.exitCode
             set(&record, .failed, outcome.message)
             guard var releases = record.releases, let index = releases.firstIndex(where: { $0.update.isSameRelease(as: update) }) else { return }
             releases[index].failures = record.failures
             releases[index].lastFailure = outcome.message
+            releases[index].lastExitCode = outcome.exitCode
             releases[index].lastAttempt = now
             // An older release whose download has gone, or is no longer that release, is passed
             // over: the next one is installed when it has cooled off.

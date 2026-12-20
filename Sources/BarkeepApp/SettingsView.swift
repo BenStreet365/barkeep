@@ -90,6 +90,18 @@ struct SettingsView: View {
                 toggle(Key.automaticSelfUpdates, "Install new versions of Barkeep automatically", value: config.automaticSelfUpdates)
                 number(Key.selfUpdateDeferralDays, "Wait before installing them", value: config.selfUpdateDeferralDays, unit: "days",
                        range: 0...Configuration.maxSelfUpdateDeferralDays)
+                if let report = model.selfUpdateReport {
+                    LabeledContent("Status") {
+                        Text(report.message).multilineTextAlignment(.trailing)
+                    }
+                }
+                if let lastCheck = model.selfUpdateState?.lastCheck {
+                    LabeledContent("Last checked", value: lastCheck.formatted(date: .abbreviated, time: .shortened))
+                }
+                Button(model.checkingSelfUpdate ? "Checking…" : "Check for Barkeep Updates…") {
+                    delegate.checkSelfUpdate()
+                }
+                .disabled(model.checkingSelfUpdate)
             }
 
             if !model.configurationWarnings.isEmpty {

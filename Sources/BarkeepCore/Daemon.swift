@@ -13,17 +13,24 @@ public enum DaemonRequest: Codable, Sendable {
     /// Change one setting on this Mac (nil: back to the default). `authorization` is Barkeep.app's
     /// `AuthorizationExternalForm`, which must hold `SettingsAuthorization.right`.
     case changeSetting(key: String, value: LocalSettings.Value?, authorization: Data)
+    /// Check for or install an update to barkeep itself.
+    case selfUpdate(checkOnly: Bool)
 }
 
 public struct DaemonReply: Codable, Sendable {
     public var ok: Bool
     public var message: String
     public var record: AppRecord?
+    public var selfUpdate: SelfUpdateReport?
+    public var exitCode: Int32?
 
-    public init(ok: Bool, message: String, record: AppRecord? = nil) {
+    public init(ok: Bool, message: String, record: AppRecord? = nil,
+                selfUpdate: SelfUpdateReport? = nil, exitCode: Int32? = nil) {
         self.ok = ok
         self.message = message
         self.record = record
+        self.selfUpdate = selfUpdate
+        self.exitCode = exitCode
     }
 }
 
@@ -83,7 +90,12 @@ public final class Daemon: @unchecked Sendable {
     static let stallLimit: TimeInterval = 3 * 3600
     /// Check for Updates asked again this soon after the last full check gets that check's answer.
     static let checkNowInterval: TimeInterval = 30
+    static let selfUpdateCheckInterval: TimeInterval = 60
     static let gatekeeperCheckInterval: TimeInterval = 10 * 60
+    /// Bound concurrent XPC request handling so a flood cannot exhaust the global dispatch pool.
+    static let maxConcurrentRequests = 8
+    static let updateRateLimitCount = 20
+    static let updateRateLimitWindow: TimeInterval = 60
 
     let makeConfiguration: @Sendable () -> Configuration
     let log: Log
@@ -92,10 +104,15 @@ public final class Daemon: @unchecked Sendable {
     let work = DispatchQueue(label: "\(Configuration.domain).work")
     /// Settings changes one at a time, so two can't overwrite each other.
     let settings = DispatchQueue(label: "\(Configuration.domain).settings")
+    private let requestQueue = DispatchQueue(label: "\(Configuration.domain).xpc", attributes: .concurrent)
+    private let requestSlots = DispatchSemaphore(value: maxConcurrentRequests)
     private var lastSelfUpdate: Date?
     /// When the pass under way last got somewhere; nil between passes.
     private let progress = Locked<Date?>(nil)
     private let lastFullCheck = Locked<Date?>(nil)
+    private let lastSelfUpdateCheck = Locked<(date: Date, report: SelfUpdateReport)?>(nil)
+    private let inFlightUpdates = Locked<Set<String>>([])
+    private let updateRequests = Locked<[uid_t: [Date]]>([:])
     private let gatekeeper = Locked<(mode: Gatekeeper.Mode, at: Date)?>(nil)
     private let startedFrom: FileIdentity?
 
@@ -119,9 +136,17 @@ public final class Daemon: @unchecked Sendable {
         let config = makeConfiguration()
         let barkeeper = Barkeeper(config: config, log: log, helperExecutable: helperExecutable)
         barkeeper.gatekeeperMode = gatekeeperMode()
+        barkeeper.selfUpdateReport = SelfUpdateState.load()?.lastReport
         barkeeper.onProgress = { [progress] in progress.withValue { $0 = Date() } }
         barkeeper.onSave = { [progress] _ in progress.withValue { $0 = Date() } }
         return (barkeeper, config)
+    }
+
+    func saveSelfUpdateReport(_ report: SelfUpdateReport) {
+        let (barkeeper, _) = makeBarkeeper()
+        var state = barkeeper.loadState()
+        state.selfUpdate = report
+        barkeeper.save(&state)
     }
 
     /// The Mac's Gatekeeper setting, looked up every ten minutes rather than every pass.
@@ -193,6 +218,7 @@ public final class Daemon: @unchecked Sendable {
         let updater = SelfUpdater(config: makeConfiguration(), log: log, currentVersion: version)
         updater.executablePath = helperExecutable
         let report = watched { updater.run(checkOnly: false, mode: .automatic) }
+        saveSelfUpdateReport(report)
         if report.action == .updated {
             // launchd starts the new binary (KeepAlive).
             log.info("Restarting into barkeep \(report.availableVersion ?? "")")
@@ -208,7 +234,10 @@ public final class Daemon: @unchecked Sendable {
         case .ping:
             return DaemonReply(ok: true, message: "barkeep \(version)")
         case .checkNow:
-            guard config.allowUserInitiatedUpdates else { return DaemonReply(ok: false, message: "Your administrator has turned off checking for updates from Barkeep") }
+            guard config.allowUserInitiatedUpdates else {
+                return DaemonReply(ok: false, message: "Your administrator has turned off checking for updates from Barkeep",
+                                   exitCode: ExitStatus.notAuthorized.rawValue)
+            }
             log.info("A user (uid \(uid)) asked barkeep to check for updates")
             // Someone leaning on the button gets the answer of the check just made.
             let recent = lastFullCheck.withValue { $0.map { Date().timeIntervalSince($0) < Self.checkNowInterval } ?? false }
@@ -217,10 +246,37 @@ public final class Daemon: @unchecked Sendable {
             let waiting = state.apps.filter { $0.available != nil && visibility.isVisible($0.app.path, to: uid) }.count
             return DaemonReply(ok: true, message: waiting == 0 ? "All apps are up to date" : "\(waiting) update\(waiting == 1 ? "" : "s") found")
         case .updateNow(let path):
-            guard config.allowUserInitiatedUpdates else { return DaemonReply(ok: false, message: "Your administrator has turned off updating apps from Barkeep") }
+            guard config.allowUserInitiatedUpdates else {
+                return DaemonReply(ok: false, message: "Your administrator has turned off updating apps from Barkeep",
+                                   exitCode: ExitStatus.notAuthorized.rawValue)
+            }
             let standard = URL(fileURLWithPath: path).standardizedFileURL.path
-            let notManaged = DaemonReply(ok: false, message: "Barkeep does not manage \(standard)")
+            let notManaged = DaemonReply(ok: false, message: "Barkeep does not manage \(standard)",
+                                         exitCode: ExitStatus.appNotFound.rawValue)
             guard Visibility.local().isVisible(standard, to: uid) else { return notManaged }
+            if uid != 0 {
+                let now = Date()
+                let allowed = updateRequests.withValue { table -> Bool in
+                    var history = (table[uid] ?? []).filter { now.timeIntervalSince($0) < Self.updateRateLimitWindow }
+                    guard history.count < Self.updateRateLimitCount else {
+                        table[uid] = history
+                        return false
+                    }
+                    history.append(now)
+                    table[uid] = history
+                    return true
+                }
+                guard allowed else {
+                    return DaemonReply(ok: false, message: "Too many update requests; try again in a minute",
+                                       exitCode: ExitStatus.busy.rawValue)
+                }
+            }
+            let claimed = inFlightUpdates.withValue { $0.insert(standard).inserted }
+            guard claimed else {
+                return DaemonReply(ok: false, message: "An update for \((standard as NSString).lastPathComponent) is already in progress",
+                                   exitCode: ExitStatus.busy.rawValue)
+            }
+            defer { _ = inFlightUpdates.withValue { $0.remove(standard) } }
             log.info("A user (uid \(uid)) asked barkeep to update \(standard)")
             var state = work.sync { tick(requested: [standard]) }
             // An open app has been asked to quit (Barkeep.app does it); install as soon as it has.
@@ -232,33 +288,81 @@ public final class Daemon: @unchecked Sendable {
                 if RunningProcesses.pids(inside: url).isEmpty { state = work.sync { tick() } }
             }
             guard let record = state.record(forPath: standard) else { return notManaged }
-            return DaemonReply(ok: record.status != .failed, message: record.message, record: record)
+            let code = record.status == .failed ? (record.lastExitCode ?? ExitStatus.installFailed.rawValue) : nil
+            return DaemonReply(ok: record.status != .failed, message: record.message, record: record, exitCode: code)
         case .changeSetting(let key, let value, let authorization):
             // The password, not just the account: a process running as an administrator can't
             // change root's policy without it.
             guard uid == 0 || SettingsAuthorization.verify(authorization) else {
-                return DaemonReply(ok: false, message: "An administrator's name and password are needed to change settings")
+                return DaemonReply(ok: false, message: "An administrator's name and password are needed to change settings",
+                                   exitCode: ExitStatus.notAuthorized.rawValue)
             }
             do {
                 try settings.sync { try LocalSettings.set(key, to: value, managedKeys: config.managedKeys) }
             } catch {
-                return DaemonReply(ok: false, message: "\(error)")
+                return DaemonReply(ok: false, message: "\(error)",
+                                   exitCode: (error as? BarkeepError)?.status.rawValue ?? ExitStatus.failure.rawValue)
             }
             log.info("A user (uid \(uid)) changed \(key) to \(value.map { "\($0.plist)" } ?? "its default")")
             // Saved again with the new settings, which Barkeep.app reads from the state.
             work.async { [self] in tick() }
             return DaemonReply(ok: true, message: "Saved")
+        case .selfUpdate(let checkOnly):
+            if checkOnly {
+                if uid != 0, let cached = lastSelfUpdateCheck.withValue({ $0 }),
+                   Date().timeIntervalSince(cached.date) < Self.selfUpdateCheckInterval {
+                    return DaemonReply(ok: cached.report.action != .failed, message: cached.report.message,
+                                       selfUpdate: cached.report, exitCode: cached.report.exitCode)
+                }
+                let report = work.sync { [self] in
+                    let updater = SelfUpdater(config: config, log: log, currentVersion: version)
+                    updater.executablePath = helperExecutable
+                    let r = watched { updater.run(checkOnly: true, mode: .requested) }
+                    saveSelfUpdateReport(r)
+                    return r
+                }
+                lastSelfUpdateCheck.withValue { $0 = (Date(), report) }
+                return DaemonReply(ok: report.action != .failed, message: report.message,
+                                   selfUpdate: report, exitCode: report.exitCode)
+            }
+            guard uid == 0 || config.allowUserInitiatedUpdates else {
+                return DaemonReply(ok: false, message: "Your administrator has turned off updating from Barkeep",
+                                   exitCode: ExitStatus.notAuthorized.rawValue)
+            }
+            let report = work.sync { [self] in
+                let updater = SelfUpdater(config: config, log: log, currentVersion: version)
+                updater.executablePath = helperExecutable
+                let r = watched { updater.run(checkOnly: false, mode: .requested) }
+                saveSelfUpdateReport(r)
+                return r
+            }
+            if report.action == .updated {
+                log.info("Restarting into barkeep \(report.availableVersion ?? "")")
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) { exit(0) }
+            }
+            return DaemonReply(ok: report.action != .failed && report.action != .disabled,
+                               message: report.message, selfUpdate: report, exitCode: report.exitCode)
         }
     }
 
     /// One client's connection: each request is answered off the connection's queue, since an
-    /// update can take minutes.
+    /// update can take minutes. Concurrency is bounded so requests cannot exhaust system threads.
     func accept(_ peer: xpc_connection_t) {
         xpc_connection_set_event_handler(peer) { [self] message in
             guard xpc_get_type(message) == XPC_TYPE_DICTIONARY else { return }
+            guard requestSlots.wait(timeout: .now()) == .success else {
+                let busy = DaemonReply(ok: false, message: "Barkeep is busy handling other requests; try again shortly",
+                                       exitCode: ExitStatus.busy.rawValue)
+                if let response = xpc_dictionary_create_reply(message), let data = try? JSONEncoder().encode(busy) {
+                    DaemonWire.set(data, DaemonWire.replyKey, in: response)
+                    xpc_connection_send_message(peer, response)
+                }
+                return
+            }
             // Who connected, as the kernel says: nothing in the message is trusted for this.
             let uid = xpc_connection_get_euid(peer)
-            DispatchQueue.global().async { [self] in
+            requestQueue.async { [self] in
+                defer { requestSlots.signal() }
                 let reply: DaemonReply
                 if let data = DaemonWire.data(message, DaemonWire.requestKey),
                    let request = try? JSONDecoder().decode(DaemonRequest.self, from: data) {

@@ -17,6 +17,7 @@ USAGE:
   barkeep run [--app <id|path>] [--check-feeds] [--json]
                                           One full pass, installing what policy allows (root)
   barkeep show-config [--json]            Effective settings and where they came from
+  barkeep doctor [--json]                 Check barkeep's health, permissions and settings
   barkeep self-update [--check] [--latest] [--json]
                                           Update barkeep itself from GitHub releases
   barkeep uninstall [--dry-run]           Remove barkeep, Barkeep.app, its daemons and data (root)
@@ -66,6 +67,8 @@ struct Arguments {
     var configFile: String?
     var app: String?
     var uid: uid_t?
+    var archiveKind: String?
+    var maxBytes: Int64?
     var json = false
     var verbose = false
     var quiet = false
@@ -90,6 +93,10 @@ struct Arguments {
             case "--uid":
                 guard let n = uid_t(try value(arg)) else { throw BarkeepError(.usage, "--uid needs a number") }
                 uid = n
+            case "--kind": archiveKind = try value(arg)
+            case "--max-bytes":
+                guard let n = Int64(try value(arg)), n > 0 else { throw BarkeepError(.usage, "--max-bytes needs a positive number") }
+                maxBytes = n
             case "--feed": feed = try value(arg)
             case "--json": json = true
             case "--verbose", "-v": verbose = true
@@ -164,15 +171,35 @@ func findApp(_ spec: String, scanner: AppScanner) throws -> URL {
     return first.url
 }
 
-/// The hidden commands root uses to read or delete a user's files as that user.
+/// The hidden commands root uses to read, extract, register or delete a user's files as that user.
 func runHelper(_ command: String, _ args: Arguments) throws -> Int32 {
-    guard args.positional.count == 1, let uid = args.uid else { throw BarkeepError(.usage, "\(command) needs a path and --uid") }
-    try TargetUser.dropPrivileges(to: uid)
-    let url = URL(fileURLWithPath: args.positional[0])
-    if command == "_inspect" {
-        emitJSON(try InstalledApp.inspect(url, deep: args.deep))
-    } else {
-        try FileManager.default.removeItem(at: url)
+    guard let uid = args.uid else { throw BarkeepError(.usage, "\(command) needs --uid") }
+    switch command {
+    case "_extract":
+        guard args.positional.count == 2,
+              let rawKind = args.archiveKind, let kind = ArchiveKind(rawValue: rawKind),
+              kind == .zip || kind == .tar else {
+            throw BarkeepError(.usage, "_extract needs archive, destination, --kind <zip|tar> and --uid")
+        }
+        try TargetUser.dropPrivileges(to: uid)
+        try Archive.extract(URL(fileURLWithPath: args.positional[0]), kind: kind,
+                            into: URL(fileURLWithPath: args.positional[1]),
+                            maxBytes: args.maxBytes ?? Archive.defaultMaxExtractedBytes)
+    case "_lsregister":
+        guard args.positional.count == 1 else { throw BarkeepError(.usage, "_lsregister needs a path and --uid") }
+        try TargetUser.dropPrivileges(to: uid)
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        let result = try Command.run(lsregister, ["-f", args.positional[0]], timeout: 60)
+        return result.timedOut ? ExitStatus.failure.rawValue : result.status
+    default:
+        guard args.positional.count == 1 else { throw BarkeepError(.usage, "\(command) needs a path and --uid") }
+        try TargetUser.dropPrivileges(to: uid)
+        let url = URL(fileURLWithPath: args.positional[0])
+        if command == "_inspect" {
+            emitJSON(try InstalledApp.inspect(url, deep: args.deep))
+        } else {
+            try FileManager.default.removeItem(at: url)
+        }
     }
     return ExitStatus.success.rawValue
 }
@@ -203,7 +230,7 @@ func run() -> Int32 {
         let helper = Bundle.main.executablePath
 
         switch command {
-        case "_inspect", "_remove":
+        case "_inspect", "_remove", "_extract", "_lsregister":
             return try runHelper(command, args)
 
         case "status":
@@ -309,6 +336,7 @@ func run() -> Int32 {
             }
             let record: AppRecord?
             let message: String
+            var replyExitCode: Int32?
             if isRoot {
                 log.attachFile(at: config.effectiveLogFilePath())
                 guard let lock = try? UpdateLock(timeout: 60) else { throw BarkeepError(.busy, "The daemon is busy; try again shortly") }
@@ -323,15 +351,16 @@ func run() -> Int32 {
                 let reply = try DaemonClient.send(.updateNow(path: url.path))
                 record = reply.record
                 message = reply.message
+                replyExitCode = reply.exitCode
             }
             if args.json { emitJSON(record) } else { print("RESULT \(record?.status.rawValue ?? "unknown"): \(message.escapingControlCharacters)") }
             switch record?.status {
-            case .failed?: return ExitStatus.installFailed.rawValue
+            case .failed?: return record?.lastExitCode ?? replyExitCode ?? ExitStatus.installFailed.rawValue
             case .coolingOff?: return ExitStatus.deferred.rawValue
             case .waitingForQuit?, .closingSoon?: return ExitStatus.appRunning.rawValue
             case .noSource?: return ExitStatus.noUpdateSource.rawValue
             case .unsupported?: return ExitStatus.appUnsupported.rawValue
-            case nil: return ExitStatus.appNotFound.rawValue
+            case nil: return replyExitCode ?? ExitStatus.appNotFound.rawValue
             default: return ExitStatus.success.rawValue
             }
 
@@ -349,6 +378,81 @@ func run() -> Int32 {
             }
             return ExitStatus.success.rawValue
 
+        case "doctor":
+            struct FailedApp: Encodable {
+                let name: String
+                let path: String
+                let exitCode: Int32?
+                let message: String
+            }
+            struct DoctorReport: Encodable {
+                let version: String
+                let daemonReachable: Bool
+                let daemonVersion: String?
+                let daemonError: String?
+                let binaryPathProblem: String?
+                let gatekeeper: Gatekeeper.Mode
+                let profileInstalled: Bool
+                let configurationWarnings: [String]
+                let lastScan: Date?
+                let lastCheck: Date?
+                let stateStale: Bool
+                let appManagementFailures: [String]
+                let failedApps: [FailedApp]
+                let selfUpdate: SelfUpdateReport?
+                let healthy: Bool
+            }
+            let loader = ConfigurationLoader()
+            let (config, configWarnings) = loader.load(overrideFile: isRoot ? args.configFile : nil)
+            let pingReply = try? DaemonClient.send(.ping)
+            let daemonReachable = pingReply?.ok == true
+            let daemonError: String? = daemonReachable ? nil : (pingReply?.message ?? "Cannot reach \(Daemon.label)")
+            let binaryPathProblem = FileManager.default.fileExists(atPath: Paths.binaryPath)
+                ? PathSafety.problem(with: Paths.binaryPath) : "\(Paths.binaryPath) is missing"
+            let gatekeeper = Gatekeeper.mode()
+            let profileInstalled = FileManager.default.fileExists(atPath: loader.devicePath)
+            let state = State.loadForCurrentUser()
+            let staleLimit = max(Double(config.checkIntervalMinutes) * 2 * 60, 3600)
+            let stateStale = state?.lastCheck.map { Date().timeIntervalSince($0) > staleLimit } ?? true
+            let failed = (state?.apps ?? []).filter { $0.status == .failed }.map {
+                FailedApp(name: $0.app.name, path: $0.app.path, exitCode: $0.lastExitCode, message: $0.message)
+            }
+            let tccFailures = (state?.apps ?? []).filter {
+                $0.status == .failed && ($0.lastExitCode == ExitStatus.appManagementDenied.rawValue || $0.message.localizedCaseInsensitiveContains("App Management"))
+            }.map(\.app.path)
+            let selfUpdate = state?.selfUpdate ?? SelfUpdateState.load()?.lastReport
+            let healthy = daemonReachable && binaryPathProblem == nil && configWarnings.isEmpty
+                && !stateStale && tccFailures.isEmpty && failed.isEmpty
+            let report = DoctorReport(
+                version: version, daemonReachable: daemonReachable,
+                daemonVersion: daemonReachable ? pingReply?.message : nil, daemonError: daemonError,
+                binaryPathProblem: binaryPathProblem, gatekeeper: gatekeeper,
+                profileInstalled: profileInstalled, configurationWarnings: configWarnings,
+                lastScan: state?.lastScan, lastCheck: state?.lastCheck, stateStale: stateStale,
+                appManagementFailures: tccFailures, failedApps: failed,
+                selfUpdate: selfUpdate, healthy: healthy
+            )
+            if args.json { emitJSON(report) } else {
+                print("barkeep \(version) doctor")
+                print("Daemon:             \(daemonReachable ? "reachable (\(pingReply?.message ?? ""))" : "unreachable (\(daemonError ?? "?"))")")
+                print("Binary path:        \(binaryPathProblem ?? "OK (\(Paths.binaryPath))")")
+                print("Gatekeeper:         \(gatekeeper.rawValue)")
+                print("Profile installed:  \(profileInstalled ? "yes" : "no")")
+                print("Config warnings:    \(configWarnings.isEmpty ? "none" : "\(configWarnings.count)")")
+                for w in configWarnings { print("    WARN \(w)") }
+                print("Last scan:          \(format(state?.lastScan))")
+                print("Last check:         \(format(state?.lastCheck))\(stateStale ? " (stale)" : "")")
+                print("App Mgmt failures:  \(tccFailures.isEmpty ? "none" : tccFailures.joined(separator: ", "))")
+                print("Failed apps:        \(failed.isEmpty ? "none" : "\(failed.count)")")
+                for f in failed {
+                    let code = f.exitCode.map { "exit \($0)" } ?? "no code"
+                    print("    \(f.name) [\(code)]: \(f.message.escapingControlCharacters)")
+                }
+                print("Self-update:        \(selfUpdate.map { "\($0.action.rawValue): \($0.message.escapingControlCharacters)" } ?? "no report yet")")
+                print("Overall:            \(healthy ? "healthy" : "issues found")")
+            }
+            return healthy ? ExitStatus.success.rawValue : ExitStatus.failure.rawValue
+
         case "daemon":
             guard isRoot else { throw BarkeepError(.notAuthorized, "daemon may only be used by root") }
             let (initial, _) = ConfigurationLoader().load(overrideFile: args.configFile)
@@ -356,9 +460,16 @@ func run() -> Int32 {
             log.attachFile(at: initial.effectiveLogFilePath())
             let configFile = args.configFile
             let daemonLog = log
+            let warningLock = NSLock()
+            nonisolated(unsafe) var lastWarnings: [String] = []
             let daemon = Daemon(log: log, helperExecutable: helper, version: version) {
                 let (config, warnings) = ConfigurationLoader().load(overrideFile: configFile)
-                warnings.forEach { daemonLog.debug($0) }
+                let changed = warningLock.withLock { () -> Bool in
+                    guard warnings != lastWarnings else { return false }
+                    lastWarnings = warnings
+                    return true
+                }
+                if changed { warnings.forEach { daemonLog.warning($0) } }
                 return config
             }
             try daemon.run()

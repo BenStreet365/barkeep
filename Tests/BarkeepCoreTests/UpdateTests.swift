@@ -106,10 +106,75 @@ final class UpdateTests: XCTestCase {
     func testSparkleAppsNeedAnEdDSASignature() throws {
         let app = try installed(extraInfo: ["SUPublicEDKey": "c29tZSBrZXkgdGhhdCBpcyAzMiBieXRlcyBsb25nISE="])
         var (update, _) = try published(version: "2.0")
-        update.build = "2.0" // From a Sparkle feed
-        let outcome = makeUpdater().update(app, to: update, source: source)
+        update.build = "2.0"
+        let sparkleSource = ResolvedSource(
+            definition: AppSourceDefinition(bundleIdentifier: id, kind: .sparkle, feedURL: "file:///unused"),
+            origin: .profile, evidence: "test"
+        )
+        let outcome = makeUpdater().update(app, to: update, source: sparkleSource)
         XCTAssertEqual(outcome.exitCode, ExitStatus.checksumMismatch.rawValue, outcome.message)
         XCTAssertTrue(outcome.message.contains("EdDSA"), outcome.message)
+    }
+
+    func testPackageInfoBundleVersionParsing() {
+        let bundleXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <pkg-info identifier="com.example.pkg" version="9.9">
+          <bundle id="com.example.app" CFBundleShortVersionString="2.4.0" CFBundleVersion="240"/>
+          <bundle id="com.example.helper" CFBundleShortVersionString="9.0.0" CFBundleVersion="900"/>
+        </pkg-info>
+        """.utf8)
+        let found = AppUpdater.packageBundleVersion(fromPackageInfo: bundleXML, bundleID: "com.example.APP")
+        XCTAssertEqual(found?.short, "2.4.0")
+        XCTAssertEqual(found?.build, "240")
+
+        let rootXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <pkg-info identifier="com.example.app" version="3.1.0"/>
+        """.utf8)
+        let rootFound = AppUpdater.packageBundleVersion(fromPackageInfo: rootXML, bundleID: "com.example.app")
+        XCTAssertEqual(rootFound?.short, "3.1.0")
+        XCTAssertNil(rootFound?.build)
+    }
+
+    func testArchiveExtractionEnforcesSizeLimit() throws {
+        let app = try fixtures.makeApp(in: fixtures.folder("big"), version: "1.0")
+        let zip = try fixtures.zip(app, as: "big.zip")
+        let dest = try fixtures.folder("out")
+        XCTAssertThrowsError(try Archive.extract(zip, kind: .zip, into: dest, maxBytes: 100)) { error in
+            XCTAssertEqual((error as? BarkeepError)?.status, .archiveError)
+        }
+    }
+
+    func testFailurePreservesSpecificExitCode() throws {
+        let app = try installed()
+        var (update, _) = try published(version: "2.0")
+        update.sha256 = String(repeating: "a", count: 64)
+        let missingFeed = fixtures.root.appendingPathComponent("does-not-exist.json")
+        var config = Fixtures.testConfiguration(scanning: applications)
+        config.appSources = [AppSourceDefinition(bundleIdentifier: id, kind: .json, feedURL: missingFeed.absoluteString,
+                                                 versionPath: "v", downloadURL: update.downloadURL)]
+        let statePath = fixtures.root.appendingPathComponent("FailState.json").path
+        let b = Barkeeper(config: config, log: Fixtures.quietLog())
+        b.statePath = statePath
+        b.stateMustBeRootOwned = false
+        b.effectiveUID = 0
+        b.scanner.isRoot = false
+        b.scanner.homes = []
+        b.updater = makeUpdater(config)
+        let state = b.cycle(CycleOptions())
+        let failed = try XCTUnwrap(state.apps.first)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.lastExitCode, ExitStatus.feedError.rawValue)
+
+        // Direct install failure preserves checksumMismatch (26).
+        var record = AppRecord(app: app, status: .installing, message: "")
+        var s = state
+        record.releases = [KnownRelease(update: update, seen: Date())]
+        record.available = update
+        b.install(&record, update, source, state: &s, records: [record])
+        XCTAssertEqual(record.status, .failed)
+        XCTAssertEqual(record.lastExitCode, ExitStatus.checksumMismatch.rawValue)
     }
 
     func testWaitsForARunningApp() throws {

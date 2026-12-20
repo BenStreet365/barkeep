@@ -29,7 +29,10 @@ final class VisibilityTests: XCTestCase {
     func testAViewLeavesOutOtherPeoplesApps() {
         var state = State()
         state.apps = ["/Applications/Shared.app", "/Users/alex/Applications/Alex.app", "/Users/al/Applications/Al.app"].map(record)
-        XCTAssertEqual(visibility.view(of: state, for: 9501).apps.map(\.app.name), ["Shared.app", "Alex.app"])
+        state.feedCache = ["sparkle:https://example.com/private.xml": FeedCacheEntry(etag: "\"abc\"", releases: [])]
+        let alexView = visibility.view(of: state, for: 9501)
+        XCTAssertEqual(alexView.apps.map(\.app.name), ["Shared.app", "Alex.app"])
+        XCTAssertNil(alexView.feedCache, "feed cache must not be leaked in user views")
         XCTAssertEqual(visibility.view(of: state, for: 9502).apps.map(\.app.name), ["Shared.app", "Al.app"])
         XCTAssertEqual(visibility.view(of: state, for: 9600).apps.map(\.app.name), ["Shared.app"])
         XCTAssertTrue(visibility.isVisible("/Users/alex/Applications/Alex.app", to: 0))

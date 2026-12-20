@@ -106,10 +106,21 @@ struct MainView: View {
                     Button {
                         model.checkNow()
                     } label: {
-                        Label("Check for Updates", systemImage: "arrow.clockwise")
+                        Label("Check Apps", systemImage: "arrow.clockwise")
                     }
                     .disabled(model.checking || !model.userUpdatesAllowed)
-                    .help(model.userUpdatesAllowed ? "Check every app's update feed now" : "Turned off by your administrator")
+                    .help(model.userUpdatesAllowed ? "Check every monitored app's update feed now" : "Turned off by your administrator")
+                }
+                if model.userUpdatesAllowed && model.readyToUpdate.count > 1 {
+                    ToolbarItem {
+                        Button {
+                            delegate.confirmAndUpdateAll(model.readyToUpdate)
+                        } label: {
+                            Label("Update All", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(!model.updating.isEmpty)
+                        .help("Update all \(model.readyToUpdate.count) apps that are ready")
+                    }
                 }
                 ToolbarItem {
                     filterMenu
@@ -310,6 +321,9 @@ struct AppDetail: View {
                     row("Found", record.firstSeen.map(date))
                     row("Installs after", record.installableAfter.map(date))
                     row("Deadline", record.deadline.map(date) ?? "None")
+                    if let raw = (next ?? available).releaseNotesURL, let url = URL(string: raw), url.scheme == "https" {
+                        Link("Release Notes…", destination: url)
+                    }
                 }
                 row("Last updated", record.lastUpdated.map(date))
                 row("Previous", record.previousVersion)

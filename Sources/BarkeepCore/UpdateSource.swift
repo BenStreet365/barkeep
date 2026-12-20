@@ -90,6 +90,11 @@ public struct AppSourceDefinition: Codable, Sendable, Equatable {
         static let expectedTeamIdentifier = "ExpectedTeamIdentifier"
         static let channel = "Channel"
         static let note = "Note"
+
+        static let allKnown: Set<String> = [
+            bundleIdentifier, type, feedURL, repository, assetPattern, versionPath, versionPattern,
+            releaseDatePath, downloadURL, downloadPath, expectedTeamIdentifier, channel, note,
+        ]
     }
 
     /// Reads one `AppSources` entry from a profile, checking that it has what its type needs.

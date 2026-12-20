@@ -24,7 +24,8 @@ they like. To be installed it must:
 2. match the checksum in the feed, and for an app with `SUPublicEDKey`, carry a valid EdDSA
    signature from that key (a feed attacker can change the checksum, but not sign with the
    vendor's key);
-3. contain exactly one app with the installed app's bundle ID;
+3. contain exactly one app with the installed app's bundle ID (zip and tar archives are extracted
+   as `nobody` with an uncompressed size limit, and XML feeds never load external entities or DTDs);
 4. be validly signed (strict, all architectures, nested code), not ad hoc, by a certificate Apple
    issued, with the installed copy's Team ID and any expected or allowed Team IDs;
 5. satisfy the installed copy's designated requirement;
@@ -40,7 +41,9 @@ they like. To be installed it must:
 Steps 4 to 7 run on a copy in a root-owned staging folder on the same volume, and that copy is
 what is swapped in, so the file can't be changed between check and install. Installer packages
 are checked for a Developer ID Installer signature from the app's team and notarisation before
-they run, and the app they leave behind is checked again.
+they run, and the app they leave behind is checked again. When a package's `PackageInfo` declares
+the app's version, barkeep checks before running `installer` that it is newer and not ahead of a
+pinned cooled-off release.
 
 What this can't stop: the vendor itself shipping something bad, correctly signed and notarised.
 The cooling-off period gives others time to find out first, and `AppSettings` can hold back

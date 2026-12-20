@@ -37,10 +37,11 @@ public struct Visibility: Sendable {
         return owner(of: path).map { $0.uid == uid } ?? true
     }
 
-    /// `state` without the apps in other people's home folders.
+    /// `state` without the apps in other people's home folders (or the daemon's feed cache).
     public func view(of state: State, for uid: uid_t) -> State {
         var view = state
         view.apps = state.apps.filter { owner(of: $0.app.path).map { $0.uid == uid } ?? true }
+        view.feedCache = nil
         return view
     }
 }

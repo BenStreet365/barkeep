@@ -61,6 +61,40 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(warnings.count, 5, "\(warnings)")
     }
 
+    func testUnknownKeysAreWarnedExceptPayloadMetadata() {
+        var config = Configuration()
+        let warnings = config.apply([
+            "PayloadType": Configuration.domain,
+            "PayloadUUID": "00000000-0000-0000-0000-000000000000",
+            "EnforceDeadline": false, // typo for EnforceDeadlines
+            "AppSources": [[
+                "BundleIdentifier": "com.example.app",
+                "Type": "Sparkle",
+                "FeedURL": "https://example.com/appcast.xml",
+                "TypoKey": "x",
+            ]],
+            "AppSettings": [
+                "com.example.app": ["CoolingOffHours": 12, "Bogus": true],
+            ],
+        ], source: "p")
+        XCTAssertTrue(warnings.contains { $0.contains("Unknown key EnforceDeadline") }, "\(warnings)")
+        XCTAssertTrue(warnings.contains { $0.contains("unknown key TypoKey") }, "\(warnings)")
+        XCTAssertTrue(warnings.contains { $0.contains("Unknown key Bogus") }, "\(warnings)")
+        XCTAssertFalse(warnings.contains { $0.contains("PayloadType") || $0.contains("PayloadUUID") }, "\(warnings)")
+    }
+
+    func testAppSettingsLookupIsCaseInsensitive() {
+        var config = Configuration()
+        _ = config.apply([
+            "AppSettings": [
+                "com.google.chrome": ["CoolingOffHours": 0, "DeadlineDays": 2, "Excluded": true],
+            ],
+        ], source: "p")
+        XCTAssertTrue(config.isExcluded("com.google.Chrome"))
+        XCTAssertEqual(config.timing(for: "com.google.Chrome").coolingOffHours, 0)
+        XCTAssertEqual(config.timing(for: "COM.GOOGLE.CHROME").deadlineDays, 2)
+    }
+
     func testExclusionWildcardsAndInclusion() {
         var config = Configuration()
         config.excludedBundleIdentifiers = ["com.microsoft.excel", "com.adobe.*"]
