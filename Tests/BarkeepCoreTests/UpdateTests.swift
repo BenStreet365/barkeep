@@ -137,6 +137,17 @@ final class UpdateTests: XCTestCase {
         XCTAssertNil(rootFound?.build)
     }
 
+    func testRootRefusesArchiveWithoutHelper() throws {
+        let app = try installed()
+        let (update, _) = try published(version: "2.0")
+        let updater = makeUpdater()
+        updater.effectiveUID = 0
+        let outcome = updater.update(app, to: update, source: source)
+        XCTAssertEqual(outcome.exitCode, ExitStatus.archiveError.rawValue, outcome.message)
+        XCTAssertTrue(outcome.message.contains("helper"))
+        XCTAssertEqual(try AppBundle(url: app.url).shortVersion, "1.0")
+    }
+
     func testArchiveExtractionEnforcesSizeLimit() throws {
         let app = try fixtures.makeApp(in: fixtures.folder("big"), version: "1.0")
         let zip = try fixtures.zip(app, as: "big.zip")

@@ -3,6 +3,29 @@
 Release notes for barkeep. The release workflow publishes the section for each version as its
 GitHub Release notes, so write them for admins.
 
+## 0.5.1
+
+### Fixed
+
+- **Security** — If the daemon cannot run its extraction helper as `nobody`, it now refuses
+  the zip or tar update. Previously it could extract the archive as root.
+- **Privacy** — When a network user leaves the console, their apps stay private in other
+  users' status reports, update requests and launch guard leases, even when an absolute
+  scan path also covers their home folder.
+- Apps sharing a JSON feed now use their own `ReleaseDatePath` when calculating cooling-off
+  periods. A date from another app could previously make an update eligible too soon.
+- After a macOS upgrade, barkeep checks Sparkle feeds again for compatible releases even
+  when the feed itself hasn't changed.
+- If a feed check fails and there is no known update, Barkeep.app and `barkeep doctor`
+  keep showing the error between retries until a check succeeds.
+- Barkeep.app now sends the final five-minute warning even when the daemon's state stays
+  unchanged during the grace period.
+- A manual check for Barkeep updates keeps its result when the daemon next runs, even if
+  the last automatic check reported something different.
+- Daemon startup, self-update reports and command-line checks run as root now use the same
+  lock as app updates when saving state, preventing concurrent writes from losing changes
+  or invalidating the state seal.
+
 ## 0.5.0
 
 ### Added

@@ -142,11 +142,23 @@ public final class Daemon: @unchecked Sendable {
         return (barkeeper, config)
     }
 
-    func saveSelfUpdateReport(_ report: SelfUpdateReport) {
-        let (barkeeper, _) = makeBarkeeper()
-        var state = barkeeper.loadState()
-        state.selfUpdate = report
-        barkeeper.save(&state)
+    /// Startup and self-update both rewrite the sealed state and user views. Serialize the
+    /// whole read/modify/write with command-line passes, even when no app is being installed.
+    func saveStatus(report: SelfUpdateReport? = nil) {
+        watched {
+            let (barkeeper, _) = makeBarkeeper()
+            do {
+                let lock = try UpdateLock(timeout: 5)
+                defer { lock.release() }
+                var state = barkeeper.loadState()
+                state.gatekeeper = barkeeper.gatekeeperMode
+                state.mergeSelfUpdate(barkeeper.selfUpdateReport)
+                state.mergeSelfUpdate(report)
+                barkeeper.save(&state)
+            } catch {
+                log.warning("Deferring status refresh until the next pass: \(error)")
+            }
+        }
     }
 
     /// The Mac's Gatekeeper setting, looked up every ten minutes rather than every pass.
@@ -186,17 +198,18 @@ public final class Daemon: @unchecked Sendable {
 
     /// One pass. Runs on `work`, so passes never overlap.
     @discardableResult
-    func tick(checkFeeds: Bool = false, requested: Set<String> = [], forceRescan: Bool = false) -> State {
-        watched { pass(checkFeeds: checkFeeds, requested: requested, forceRescan: forceRescan) }
+    func tick(checkFeeds: Bool = false, requested: Set<String> = [], requestingUID: uid_t? = nil, forceRescan: Bool = false) -> State {
+        watched { pass(checkFeeds: checkFeeds, requested: requested, requestingUID: requestingUID, forceRescan: forceRescan) }
     }
 
-    private func pass(checkFeeds: Bool, requested: Set<String>, forceRescan: Bool) -> State {
+    private func pass(checkFeeds: Bool, requested: Set<String>, requestingUID: uid_t?, forceRescan: Bool) -> State {
         let (barkeeper, _) = makeBarkeeper()
         _ = UpdateLease.live(cleanUp: true)
         let state = barkeeper.loadState()
         var options = CycleOptions()
         options.checkFeeds = checkFeeds
         options.requestedPaths = requested
+        options.requestingUID = requestingUID
         options.rescan = forceRescan || checkFeeds || state.apps.isEmpty
             || state.lastScan.map { Date().timeIntervalSince($0) >= Self.rescanInterval } ?? true
         let lock: UpdateLock
@@ -218,7 +231,7 @@ public final class Daemon: @unchecked Sendable {
         let updater = SelfUpdater(config: makeConfiguration(), log: log, currentVersion: version)
         updater.executablePath = helperExecutable
         let report = watched { updater.run(checkOnly: false, mode: .automatic) }
-        saveSelfUpdateReport(report)
+        saveStatus(report: report)
         if report.action == .updated {
             // launchd starts the new binary (KeepAlive).
             log.info("Restarting into barkeep \(report.availableVersion ?? "")")
@@ -242,8 +255,10 @@ public final class Daemon: @unchecked Sendable {
             // Someone leaning on the button gets the answer of the check just made.
             let recent = lastFullCheck.withValue { $0.map { Date().timeIntervalSince($0) < Self.checkNowInterval } ?? false }
             let state = work.sync { tick(checkFeeds: !recent) }
-            let visibility = Visibility.local()
-            let waiting = state.apps.filter { $0.available != nil && visibility.isVisible($0.app.path, to: uid) }.count
+            let visibility = Visibility.local(scanPaths: config.scanPaths)
+            let waiting = state.apps.filter {
+                $0.available != nil && visibility.isVisible($0.app.path, to: uid, homeOwnerUID: $0.app.homeOwnerUID)
+            }.count
             return DaemonReply(ok: true, message: waiting == 0 ? "All apps are up to date" : "\(waiting) update\(waiting == 1 ? "" : "s") found")
         case .updateNow(let path):
             guard config.allowUserInitiatedUpdates else {
@@ -253,7 +268,8 @@ public final class Daemon: @unchecked Sendable {
             let standard = URL(fileURLWithPath: path).standardizedFileURL.path
             let notManaged = DaemonReply(ok: false, message: "Barkeep does not manage \(standard)",
                                          exitCode: ExitStatus.appNotFound.rawValue)
-            guard Visibility.local().isVisible(standard, to: uid) else { return notManaged }
+            let visibility = Visibility.local(scanPaths: config.scanPaths)
+            guard visibility.isVisible(standard, to: uid) else { return notManaged }
             if uid != 0 {
                 let now = Date()
                 let allowed = updateRequests.withValue { table -> Bool in
@@ -278,16 +294,19 @@ public final class Daemon: @unchecked Sendable {
             }
             defer { _ = inFlightUpdates.withValue { $0.remove(standard) } }
             log.info("A user (uid \(uid)) asked barkeep to update \(standard)")
-            var state = work.sync { tick(requested: [standard]) }
+            var state = work.sync { tick(requested: [standard], requestingUID: uid) }
+            guard let initial = state.record(forPath: standard),
+                  visibility.isVisible(standard, to: uid, homeOwnerUID: initial.app.homeOwnerUID) else { return notManaged }
             // An open app has been asked to quit (Barkeep.app does it); install as soon as it has.
-            if state.record(forPath: standard)?.status == .closingSoon {
+            if initial.status == .closingSoon {
                 let url = URL(fileURLWithPath: standard)
                 for _ in 0..<Self.quitWaitSteps where !RunningProcesses.pids(inside: url).isEmpty {
                     Thread.sleep(forTimeInterval: 2)
                 }
                 if RunningProcesses.pids(inside: url).isEmpty { state = work.sync { tick() } }
             }
-            guard let record = state.record(forPath: standard) else { return notManaged }
+            guard let record = state.record(forPath: standard),
+                  visibility.isVisible(standard, to: uid, homeOwnerUID: record.app.homeOwnerUID) else { return notManaged }
             let code = record.status == .failed ? (record.lastExitCode ?? ExitStatus.installFailed.rawValue) : nil
             return DaemonReply(ok: record.status != .failed, message: record.message, record: record, exitCode: code)
         case .changeSetting(let key, let value, let authorization):
@@ -318,7 +337,7 @@ public final class Daemon: @unchecked Sendable {
                     let updater = SelfUpdater(config: config, log: log, currentVersion: version)
                     updater.executablePath = helperExecutable
                     let r = watched { updater.run(checkOnly: true, mode: .requested) }
-                    saveSelfUpdateReport(r)
+                    saveStatus(report: r)
                     return r
                 }
                 lastSelfUpdateCheck.withValue { $0 = (Date(), report) }
@@ -333,7 +352,7 @@ public final class Daemon: @unchecked Sendable {
                 let updater = SelfUpdater(config: config, log: log, currentVersion: version)
                 updater.executablePath = helperExecutable
                 let r = watched { updater.run(checkOnly: false, mode: .requested) }
-                saveSelfUpdateReport(r)
+                saveStatus(report: r)
                 return r
             }
             if report.action == .updated {
@@ -389,12 +408,7 @@ public final class Daemon: @unchecked Sendable {
         do { try SettingsAuthorization.register() } catch { log.warning("\(error)") }
         // Saved again at once, so an older version's State.json (readable by everyone) is
         // replaced and each user's view written, without waiting for something to change.
-        work.async { [self] in
-            let (barkeeper, _) = makeBarkeeper()
-            var state = barkeeper.loadState()
-            state.gatekeeper = barkeeper.gatekeeperMode
-            barkeeper.save(&state)
-        }
+        work.async { [self] in saveStatus() }
         let timer = DispatchSource.makeTimerSource(queue: work)
         timer.schedule(deadline: .now() + 5, repeating: Self.tickInterval, leeway: .seconds(5))
         timer.setEventHandler { [self] in

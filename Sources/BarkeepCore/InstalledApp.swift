@@ -14,6 +14,9 @@ public struct InstalledApp: Codable, Sendable, Equatable, Identifiable {
     public var buildVersion: String?
     /// Owner of the bundle folder: root (or an admin) for /Applications, the user for ~/Applications.
     public var ownerUID: uid_t
+    /// The home containing this path can belong to a different user than the bundle itself.
+    /// Remember it across console switches, even if an absolute scan path also covers the app.
+    public var homeOwnerUID: uid_t?
     /// Set by a deep inspection: nil when the signature is missing or not valid, and
     /// `signatureProblem` says why. A quick inspection (the routine scan) leaves it nil and
     /// `signatureChecked` false.

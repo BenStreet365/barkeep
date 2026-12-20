@@ -11,6 +11,8 @@ public struct CycleOptions: Sendable {
     public var install = true
     /// Apps (by path) a user asked to update now: they are asked to quit if they are open.
     public var requestedPaths: Set<String> = []
+    /// Set by the daemon for XPC requests, checked against the actual scan before acting.
+    var requestingUID: uid_t?
     /// Only these apps (by path or bundle ID). nil means all.
     public var only: Set<String>?
 
@@ -27,7 +29,7 @@ public final class Barkeeper {
     /// Where each account's view of the state goes (root only). nil: none are written.
     public var viewDirectory: String? = State.viewDirectory
     /// Whose home folder each app is in, for the views and leases. Read once per Barkeeper.
-    public lazy var visibility: Visibility = .local()
+    public lazy var visibility: Visibility = .local(scanPaths: config.scanPaths)
     public var helperExecutable: String?
     public var effectiveUID: uid_t = geteuid()
     public var now: () -> Date = Date.init
@@ -110,15 +112,30 @@ public final class Barkeeper {
         state.relaunchAfterUpdate = config.relaunchAfterUpdate
         state.forceQuitAtDeadline = config.forceQuitAtDeadline
         if let gatekeeperMode { state.gatekeeper = gatekeeperMode }
-        if let selfUpdateReport { state.selfUpdate = selfUpdateReport }
+        state.mergeSelfUpdate(selfUpdateReport)
 
         let previous = Dictionary(state.apps.map { ($0.app.path, $0) }, uniquingKeysWith: { a, _ in a })
-        let apps: [InstalledApp]
+        var scanner = self.scanner
+        // Use the same account snapshot for expanding ~ and attributing the paths it finds.
+        var apps: [InstalledApp]
         if options.rescan {
+            if scanner.isRoot, scanner.homes == nil { scanner.homes = visibility.accounts.map(\.home) }
             apps = scanner.scan()
             state.lastScan = start
         } else {
             apps = scanner.refresh(state.apps.map(\.app))
+        }
+        var options = options
+        if scanner.isRoot {
+            for index in apps.indices {
+                let path = apps[index].path
+                let homeOwner = visibility.owner(of: path)?.uid ?? previous[path]?.app.homeOwnerUID
+                apps[index].homeOwnerUID = homeOwner
+                if let uid = options.requestingUID, options.requestedPaths.contains(path),
+                   !visibility.isVisible(path, to: uid, homeOwnerUID: homeOwner) {
+                    options.requestedPaths.remove(path)
+                }
+            }
         }
         func wanted(_ app: InstalledApp) -> Bool {
             options.only.map { $0.contains(app.path) || $0.contains(app.bundleIdentifier) } ?? true
@@ -149,7 +166,7 @@ public final class Barkeeper {
         if options.only == nil, let cache = state.feedCache, !cache.isEmpty {
             let activeKeys = Set(state.apps.compactMap { record -> String? in
                 guard let def = record.source?.definition else { return nil }
-                return UpdateFinder.cacheKey(for: record.app, source: def)
+                return UpdateFinder.cacheKey(for: record.app, source: def, systemVersion: finder.systemVersion)
             })
             let pruned = cache.filter { activeKeys.contains($0.key) }
             state.feedCache = pruned.isEmpty ? nil : pruned
@@ -169,6 +186,7 @@ public final class Barkeeper {
     func carryOver(_ app: InstalledApp, previous: AppRecord?) -> AppRecord {
         var record = AppRecord(app: app, status: .upToDate, message: "")
         guard let previous, previous.app.bundleIdentifier == app.bundleIdentifier else { return record }
+        record.feedFailureMessage = previous.feedFailureMessage
         guard previous.app.displayVersion == app.displayVersion else {
             // Changed outside barkeep: the app's own updater, or someone replaced it. If barkeep
             // had asked it to quit for this update, the update is done, so it should reopen.
@@ -244,7 +262,7 @@ public final class Barkeeper {
                   let source = SourceResolver.resolve(app, config: config).0,
                   source.definition.kind != .none, source.definition.kind != .vendor,
                   feedIsDue(record, source: source, options: options, now: now) else { continue }
-            let cacheKey = UpdateFinder.cacheKey(for: app, source: source.definition)
+            let cacheKey = UpdateFinder.cacheKey(for: app, source: source.definition, systemVersion: finder.systemVersion)
             let dedupKey = cacheKey ?? app.path
             if let existing = groupIndex[dedupKey] {
                 groups[existing].paths.append(app.path)
@@ -344,6 +362,7 @@ public final class Barkeeper {
             record.selected = nil
             record.lastChecked = nil
             record.feedFailures = nil
+            record.feedFailureMessage = nil
             record.versionSeen = nil
             record.failures = 0
             record.lastFailure = nil
@@ -368,16 +387,18 @@ public final class Barkeeper {
             switch result {
             case .success(let offered):
                 record.feedFailures = nil
+                record.feedFailureMessage = nil
                 record.available = offered.last
                 remember(offered, in: &record, at: checked)
             case .failure(let error):
                 record.feedFailures = (record.feedFailures ?? 0) + 1
+                record.feedFailureMessage = "Cannot check for updates to \(app.name): \(error)"
                 // An update already known doesn't need the feed again to be installed.
-                guard record.available?.isNewer(than: app) == true else {
+                if record.available?.isNewer(than: app) == true {
+                    log.debug("Cannot check for updates to \(app.name) (\(error)); carrying on with the release already known")
+                } else {
                     record.lastExitCode = (error as? BarkeepError)?.status.rawValue ?? ExitStatus.feedError.rawValue
-                    return set(&record, .failed, "Cannot check for updates to \(app.name): \(error)")
                 }
-                log.debug("Cannot check for updates to \(app.name) (\(error)); carrying on with the release already known")
             }
         }
         guard let available = record.available, available.isNewer(than: app) else {
@@ -389,8 +410,13 @@ public final class Barkeeper {
             record.versionSeen = nil
             record.failures = 0
             record.lastFailure = nil
-            record.lastExitCode = nil
             record.quitRequestedAt = nil
+            // A pass during feed backoff has no new evidence that the app is up to date.
+            if (record.feedFailures ?? 0) > 0 {
+                record.lastExitCode = record.lastExitCode ?? ExitStatus.feedError.rawValue
+                return set(&record, .failed, record.feedFailureMessage ?? "Cannot check for updates to \(app.name)")
+            }
+            record.lastExitCode = nil
             let recently = record.lastUpdated.map { now.timeIntervalSince($0) < 24 * 3600 } ?? false
             let how = record.updatedBySelf == true ? "\(app.name) updated itself to \(app.displayVersion)" : "Updated \(app.name) to \(app.displayVersion)"
             return set(&record, recently ? .updated : .upToDate, recently ? how : "\(app.name) \(app.displayVersion) is up to date")
@@ -494,7 +520,8 @@ public final class Barkeeper {
         let outcome: UpdateOutcome
         do {
             // The full signature check of the installed copy happens now, not on every scan.
-            let deep = try scanner.inspect(app.url, deep: true)
+            var deep = try scanner.inspect(app.url, deep: true)
+            deep.homeOwnerUID = app.homeOwnerUID
             guard deep.bundleIdentifier == app.bundleIdentifier, deep.displayVersion == app.displayVersion else {
                 return set(&record, .upToDate, "\(app.name) changed since it was scanned; checking again later")
             }
@@ -506,7 +533,10 @@ public final class Barkeeper {
         case .updated:
             log.info(outcome.message)
             let closedByUs = record.quitRequestedAt != nil
-            if let fresh = try? scanner.inspect(app.url) { record.app = fresh }
+            if var fresh = try? scanner.inspect(app.url) {
+                fresh.homeOwnerUID = app.homeOwnerUID
+                record.app = fresh
+            }
             record.previousVersion = app.displayVersion
             record.lastUpdated = self.now()
             record.relaunchRequested = closedByUs && config.relaunchAfterUpdate

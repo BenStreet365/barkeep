@@ -71,6 +71,8 @@ public struct AppRecord: Codable, Sendable, Equatable, Identifiable {
     public var selected: AvailableUpdate?
     /// Feed checks that failed in a row; the next ones come sooner than `CheckIntervalMinutes`.
     public var feedFailures: Int?
+    /// Retained through retry backoff, independently of any install failure.
+    public var feedFailureMessage: String?
     /// When barkeep first found this app out of date. Newer releases found while an update is
     /// waiting do not restart the clock, so frequent releases cannot put a deadline off for ever.
     public var firstSeen: Date?
@@ -109,6 +111,15 @@ public struct AppRecord: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var needsAttention: Bool { [.waitingForQuit, .closingSoon, .installing].contains(status) }
+
+    /// The final warning depends on the clock even when the daemon's state hasn't changed.
+    public func finalWarningMinutes(at now: Date) -> Int? {
+        guard status == .closingSoon, let deadline, let closeAt,
+              closeAt.timeIntervalSince(deadline) >= 10 * 60 else { return nil }
+        let remaining = closeAt.timeIntervalSince(now)
+        guard remaining > 0, remaining <= 5 * 60 else { return nil }
+        return Int(ceil(remaining / 60))
+    }
 }
 
 /// Cached ETag and parsed releases for a feed URL, so unchanged feeds (304 Not Modified)
@@ -151,7 +162,7 @@ public struct State: Codable, Sendable, Equatable {
     public var openAtLogin: Bool?
     public var relaunchAfterUpdate: Bool?
     public var forceQuitAtDeadline: Bool?
-    /// Cached ETags for update feeds, keyed by `UpdateFinder.cacheKey(for:source:)`.
+    /// Cached ETags for update feeds, keyed by `UpdateFinder.cacheKey(for:source:systemVersion:)`.
     public var feedCache: [String: FeedCacheEntry]?
     /// Whether Gatekeeper is on, for Barkeep.app's Settings window. With it off, barkeep checks
     /// notarisation itself.
@@ -160,6 +171,12 @@ public struct State: Codable, Sendable, Equatable {
     public init() {}
 
     public func record(forPath path: String) -> AppRecord? { apps.first { $0.app.path == path } }
+
+    /// A report loaded before a pass can be older than the one already in the sealed state.
+    mutating func mergeSelfUpdate(_ report: SelfUpdateReport?) {
+        guard let report, selfUpdate.map({ $0.date < report.date }) ?? true else { return }
+        selfUpdate = report
+    }
 
     /// The saved state, or nil if there is none or it cannot be trusted (not a regular file owned
     /// by root and writable only by root).

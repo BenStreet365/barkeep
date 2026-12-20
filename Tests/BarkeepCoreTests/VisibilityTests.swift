@@ -38,6 +38,54 @@ final class VisibilityTests: XCTestCase {
         XCTAssertTrue(visibility.isVisible("/Users/alex/Applications/Alex.app", to: 0))
     }
 
+    func testNetworkHomeDoesNotBecomeSharedAfterConsoleSwitch() {
+        let user = TargetUser(name: "network", uid: 9504, gid: 20, home: URL(fileURLWithPath: "/Network/Homes/remote"))
+        let path = user.applicationsDirectory.appendingPathComponent("Private.app").path
+        var state = State()
+        state.apps = [path, "/Applications/Suite/Shared.app", "/Volumes/Tools/Extra.app"].map(record)
+        let paths = Configuration.defaultScanPaths + ["/Volumes/Tools"]
+        let before = Visibility(accounts: [alex, user], scanPaths: paths)
+        XCTAssertEqual(before.privateReader(of: path), user.uid)
+        XCTAssertEqual(before.view(of: state, for: user.uid).apps.count, 3)
+        let after = Visibility(accounts: [alex], scanPaths: paths)
+        XCTAssertEqual(after.view(of: state, for: alex.uid).apps.map(\.app.name), ["Shared.app", "Extra.app"])
+        XCTAssertFalse(after.isVisible(path, to: alex.uid))
+        XCTAssertEqual(after.privateReader(of: path), 0, "an unresolved lease must stay private")
+    }
+
+    func testHomeRemainsPrivateWhenAnAbsoluteScanPathAlsoMatches() throws {
+        let fixtures = try Fixtures()
+        let folder = try fixtures.folder("Applications")
+        let url = try fixtures.makeApp(in: folder, version: "1", sign: false)
+        let network = TargetUser(name: "network", uid: 9504, gid: 20, home: fixtures.root)
+        let config = Fixtures.testConfiguration(scanning: folder)
+        let worker = Barkeeper(config: config, log: Fixtures.quietLog())
+        worker.statePath = fixtures.root.appendingPathComponent("State.json").path
+        worker.stateMustBeRootOwned = false
+        worker.viewDirectory = nil
+        worker.sealsState = false
+        worker.scanner.isRoot = false
+        let app = try worker.scanner.inspect(url)
+        var state = State()
+        state.apps = [AppRecord(app: app, status: .upToDate, message: "")]
+        try state.save(to: worker.statePath)
+
+        // Refresh an unchanged fixture, so the scanner needs no privileged helper.
+        worker.scanner.isRoot = true
+        var options = CycleOptions()
+        options.rescan = false
+        options.install = false
+        worker.visibility = Visibility(accounts: [alex, network], scanPaths: config.scanPaths)
+        let before = worker.cycle(options)
+        XCTAssertEqual(before.apps.first?.app.homeOwnerUID, network.uid)
+        worker.visibility = Visibility(accounts: [alex], scanPaths: config.scanPaths)
+        let after = worker.cycle(options)
+        let saved = try XCTUnwrap(after.apps.first?.app)
+        XCTAssertTrue(worker.visibility.view(of: after, for: alex.uid).apps.isEmpty)
+        XCTAssertFalse(worker.visibility.isVisible(saved.path, to: alex.uid, homeOwnerUID: saved.homeOwnerUID))
+        XCTAssertEqual(worker.visibility.privateReader(of: saved.path, homeOwnerUID: saved.homeOwnerUID), 0)
+    }
+
     func testStateIsNotReadableByEveryone() throws {
         let fixtures = try Fixtures()
         let path = fixtures.root.appendingPathComponent("State.json").path

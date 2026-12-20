@@ -318,8 +318,8 @@ func run() -> Int32 {
                 let url = try findApp(spec, scanner: barkeeper.scanner)
                 options.only = [url.path]
             }
-            let lock = command == "run" ? try? UpdateLock(timeout: 60) : nil
-            if command == "run", lock == nil { throw BarkeepError(.busy, "The daemon is busy; try again shortly") }
+            // Even a check saves feed results and reseals State.json when run as root.
+            let lock = isRoot ? try UpdateLock(timeout: 60) : nil
             defer { lock?.release() }
             let state = barkeeper.cycle(options)
             let shown = options.only.map { only in state.apps.filter { only.contains($0.app.path) } } ?? state.apps

@@ -81,6 +81,9 @@ folder is theirs; administrators and root see everything.
 - Each account gets its own copy without other people's apps, `Users/<uid>.json`, readable only
   by root and that account (an ACL). The `Users` folder can't be listed. Barkeep.app and
   `barkeep status` read `State.json` if they can and their own copy otherwise.
+- When a network user leaves the console, the saved home owner keeps their apps private even if
+  an absolute scan path also covers them. If ownership is unknown, only apps within the configured
+  shared scan folders are visible to standard users.
 - Both are written to a new file with their final permissions and then renamed into place, so
   neither is ever readable by more people than it should be, even for a moment.
 - The daemon learns who is asking from the kernel (the XPC connection's effective UID). Update

@@ -4,43 +4,63 @@ import Foundation
 
 /// Who may see which apps. An app in someone's home folder is theirs: barkeep keeps it up to date
 /// like any other, but only they, administrators and root see it, in Barkeep.app, `barkeep status`,
-/// the daemon's replies and the launch guard's leases. Apps anywhere else are everyone's.
+/// the daemon's replies and the launch guard's leases. Only explicit scan folders are shared.
 public struct Visibility: Sendable {
     public let accounts: [TargetUser]
+    private let homes: [(user: TargetUser, path: String)]
+    private let sharedFolders: Set<String>
 
-    public init(accounts: [TargetUser]) {
+    public init(accounts: [TargetUser], scanPaths: [String] = Configuration.defaultScanPaths) {
         self.accounts = accounts
+        homes = accounts.map { (user: $0, path: $0.home.standardizedFileURL.path.lowercased()) }
+            .filter { $0.path != "/" }.sorted { $0.path.count > $1.path.count }
+        sharedFolders = Set(scanPaths.filter { $0.hasPrefix("/") }.map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+        })
     }
 
     /// Every local account, and the console user if it is not one (a network account).
-    public static func local() -> Visibility {
+    public static func local(scanPaths: [String] = Configuration.defaultScanPaths) -> Visibility {
         var accounts = (try? TargetUser.localAccounts()) ?? []
         if let console = TargetUser.consoleUser(), !accounts.contains(where: { $0.uid == console.uid }) {
             accounts.append(console)
         }
-        return Visibility(accounts: accounts)
+        return Visibility(accounts: accounts, scanPaths: scanPaths)
     }
 
     /// The account whose home folder `path` is in, if any (the deepest, if homes are nested).
     /// Compared without case, as on the default APFS volume, so a path can only match too often.
     public func owner(of path: String) -> TargetUser? {
         let path = URL(fileURLWithPath: path).standardizedFileURL.path.lowercased()
-        return accounts
-            .map { ($0, $0.home.standardizedFileURL.path.lowercased()) }
-            .filter { $0.1 != "/" && (path == $0.1 || path.hasPrefix($0.1 + "/")) }
-            .max { $0.1.count < $1.1.count }?.0
+        return homes.first { path == $0.path || path.hasPrefix($0.path + "/") }?.user
+    }
+
+    /// A home discovered through ~ may outlive its console login in State.json. If we can
+    /// no longer identify its owner, keep it private to root. Only paths the scanner could
+    /// have found independently of ~ can be shared (nil).
+    func privateReader(of path: String, homeOwnerUID: uid_t? = nil) -> uid_t? {
+        if let owner = owner(of: path) { return owner.uid }
+        if homeOwnerUID != nil { return 0 }
+        var folder = URL(fileURLWithPath: path).standardizedFileURL.deletingLastPathComponent()
+        for _ in 0..<AppScanner.maxDepth {
+            if sharedFolders.contains(folder.path) { return nil }
+            folder.deleteLastPathComponent()
+        }
+        return 0
     }
 
     /// Whether `uid` may see the app at `path`.
-    public func isVisible(_ path: String, to uid: uid_t) -> Bool {
+    public func isVisible(_ path: String, to uid: uid_t, homeOwnerUID: uid_t? = nil) -> Bool {
         if uid == 0 || TargetUser.isAdmin(uid: uid) { return true }
-        return owner(of: path).map { $0.uid == uid } ?? true
+        return privateReader(of: path, homeOwnerUID: homeOwnerUID).map { $0 == uid } ?? true
     }
 
     /// `state` without the apps in other people's home folders (or the daemon's feed cache).
     public func view(of state: State, for uid: uid_t) -> State {
         var view = state
-        view.apps = state.apps.filter { owner(of: $0.app.path).map { $0.uid == uid } ?? true }
+        view.apps = state.apps.filter { record in
+            privateReader(of: record.app.path, homeOwnerUID: record.app.homeOwnerUID).map { $0 == uid } ?? true
+        }
         view.feedCache = nil
         return view
     }

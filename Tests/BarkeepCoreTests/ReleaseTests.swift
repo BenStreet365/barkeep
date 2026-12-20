@@ -222,6 +222,39 @@ final class ReleaseTests: XCTestCase {
         XCTAssertTrue(b.feedIsDue(failed, source: try XCTUnwrap(failed.source), options: CycleOptions(), now: t0 + 3 * day + 16 * 60))
     }
 
+    func testFeedFailureSurvivesBackoffUntilSuccessfulCheck() throws {
+        try fixtures.makeApp(in: applications, bundleID: id, version: "1.0")
+        let config = configuration(coolingOffHours: 24)
+        let failed = try pass(config, at: t0)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.lastExitCode, ExitStatus.feedError.rawValue)
+        _ = try fixtures.write(#"{"v":"1.0"}"#, to: "feed.json")
+        let waiting = try pass(config, at: t0 + 60)
+        XCTAssertEqual(waiting.lastChecked, failed.lastChecked)
+        XCTAssertEqual(waiting.status, .failed)
+        XCTAssertEqual(waiting.message, failed.message)
+        XCTAssertEqual(waiting.lastExitCode, failed.lastExitCode)
+        let recovered = try pass(config, at: t0 + 16 * 60)
+        XCTAssertEqual(recovered.status, .upToDate)
+        XCTAssertNil(recovered.feedFailureMessage)
+        XCTAssertNil(recovered.lastExitCode)
+    }
+
+    func testNewerSelfCheckSurvivesPassWithOlderInstallReport() throws {
+        let config = configuration(coolingOffHours: 24)
+        let old = SelfUpdateReport(action: .upToDate, message: "old", date: t0, currentVersion: "1")
+        let check = SelfUpdateReport(action: .available, message: "new", date: t0 + hour, currentVersion: "1")
+        let first = barkeeper(config, now: t0 + hour, sealed: true)
+        first.selfUpdateReport = check
+        XCTAssertEqual(first.cycle(CycleOptions()).selfUpdate, check)
+        let next = barkeeper(config, now: t0 + hour + 60, sealed: true)
+        next.selfUpdateReport = old
+        XCTAssertEqual(next.cycle(CycleOptions()).selfUpdate, check)
+        let latest = SelfUpdateReport(action: .updated, message: "done", date: t0 + day, currentVersion: "1")
+        next.selfUpdateReport = latest
+        XCTAssertEqual(next.cycle(CycleOptions()).selfUpdate, latest)
+    }
+
     func testFeedsAreAskedTogetherAndEachAppGetsItsOwnAnswer() throws {
         var config = Fixtures.testConfiguration(scanning: applications)
         let root = fixtures.root.absoluteString

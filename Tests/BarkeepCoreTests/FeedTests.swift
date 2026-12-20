@@ -118,7 +118,34 @@ final class FeedTests: XCTestCase {
         let vendor = AppSourceDefinition(bundleIdentifier: "x", kind: .vendor)
         XCTAssertNil(UpdateFinder.cacheKey(for: a, source: vendor))
         let sparkle = AppSourceDefinition(bundleIdentifier: "x", kind: .sparkle, feedURL: "https://example.com/appcast.xml")
-        XCTAssertEqual(UpdateFinder.cacheKey(for: a, source: sparkle), "sparkle:https://example.com/appcast.xml")
+        let oldOS = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0)
+        let newOS = OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 1)
+        XCTAssertNotEqual(UpdateFinder.cacheKey(for: a, source: sparkle, systemVersion: oldOS),
+                          UpdateFinder.cacheKey(for: a, source: sparkle, systemVersion: newOS))
+    }
+
+    func testSharedJSONFeedRespectsEachReleaseDatePath() throws {
+        let fixtures = try Fixtures()
+        let feed = try fixtures.write(#"{"v":"2","first":"2026-01-01T00:00:00Z","last":"2026-01-10T00:00:00Z"}"#, to: "feed.json")
+        let a = app(short: "1", build: "1")
+        var b = a
+        b.path = "/Applications/Y.app"
+        b.bundleIdentifier = "y"
+        var config = Fixtures.testConfiguration()
+        config.coolingOffHours = 48
+        config.appSources = [a, b].map {
+            AppSourceDefinition(bundleIdentifier: $0.bundleIdentifier, kind: .json, feedURL: feed.absoluteString,
+                                versionPath: "v", releaseDatePath: $0 == a ? "first" : "last", downloadURL: "https://example.com/app")
+        }
+        let worker = Barkeeper(config: config, log: Fixtures.quietLog())
+        let now = try XCTUnwrap(DateParsing.parse("2026-01-10T12:00:00Z"))
+        let records = [a, b].map { AppRecord(app: $0, status: .upToDate, message: "") }
+        let (results, _) = worker.fetchFeeds(for: records, options: CycleOptions(), now: now)
+        for app in [a, b] {
+            let update = try XCTUnwrap(results[app.path]?.get().first)
+            let release = KnownRelease(update: update, seen: now)
+            XCTAssertEqual(release.installableAfter(coolingOffHours: 48, now: now) <= now, app == a)
+        }
     }
 
     func testSparkleFinderPicksNewestUsableItem() throws {

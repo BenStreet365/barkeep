@@ -45,7 +45,8 @@ public final class AppUpdater {
 
     /// The one person who may see the lease on `app`: the owner of the home folder it is in.
     func leaseReader(_ app: InstalledApp) -> uid_t? {
-        isRoot ? Visibility.local().owner(of: app.path)?.uid : nil
+        guard isRoot else { return nil }
+        return Visibility.local(scanPaths: config.scanPaths).privateReader(of: app.path, homeOwnerUID: app.homeOwnerUID)
     }
 
     /// `pinned` says `update` is not the newest release, and was chosen because it has cooled
@@ -100,7 +101,10 @@ public final class AppUpdater {
             return try installApp(found, replacing: app, source: source.definition, notNewerThan: limit)
         case .zip, .tar:
             let maxExtracted = Archive.maxExtractedBytes(maximumDownloadSizeMB: config.maximumDownloadSizeMB)
-            if isRoot, let helper = helperExecutable, let nobody = TargetUser.lookup(name: "nobody") {
+            if isRoot {
+                guard let helper = helperExecutable, let nobody = TargetUser.lookup(name: "nobody"), nobody.uid != 0 else {
+                    throw BarkeepError(.archiveError, "Cannot extract \(app.name) safely without the helper and the nobody account")
+                }
                 let extractRoot = try Self.makeExtractDirectory()
                 defer {
                     _ = chown(extractRoot.path, nobody.uid, nobody.gid)

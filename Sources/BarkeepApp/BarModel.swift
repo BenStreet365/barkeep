@@ -29,7 +29,7 @@ final class BarModel {
     init() {
         reload()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
-            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.model.reload() }
+            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.model.reload(checkClock: true) }
         }
     }
 
@@ -78,7 +78,7 @@ final class BarModel {
         return "All \(monitored) monitored apps are up to date"
     }
 
-    func reload() {
+    func reload(checkClock: Bool = false) {
         // A new Barkeep.app was installed: as the agent, exit so launchd starts the new one.
         if CommandLine.arguments.contains(BarkeepApp.agentArgument), let startedFrom,
            Bundle.main.executablePath.flatMap(FileIdentity.init(path:)) != startedFrom {
@@ -91,7 +91,13 @@ final class BarModel {
         configurationWarnings = warnings
         selfUpdateState = SelfUpdateState.load()
         let fresh = State.loadForCurrentUser()
-        guard fresh != state else { return }
+        guard fresh != state else {
+            if checkClock, let fresh, fresh.notifyUsers,
+               fresh.apps.contains(where: { $0.finalWarningMinutes(at: Date()) != nil }) {
+                onReload?(fresh)
+            }
+            return
+        }
         state = fresh
         if let fresh { onReload?(fresh) }
     }

@@ -52,6 +52,24 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(decide(update, timing(coolingOff: 0, deadline: 3, forceQuit: true), at: t0 + 3 * day + hour, running: true).action, .forceQuit)
     }
 
+    func testFinalWarningFollowsClockWithoutAStateChange() {
+        let app = InstalledApp(path: "/Applications/Test.app", name: "Test", bundleIdentifier: "example.test",
+                               shortVersion: "1", buildVersion: nil, ownerUID: 0, signing: nil, signatureProblem: nil,
+                               designatedRequirement: nil, metadata: UpdateMetadata())
+        var record = AppRecord(app: app, status: .closingSoon, message: "")
+        record.deadline = t0
+        record.closeAt = t0 + 600
+        XCTAssertNil(record.finalWarningMinutes(at: t0 + 299))
+        XCTAssertEqual(record.finalWarningMinutes(at: t0 + 300), 5)
+        XCTAssertEqual(record.finalWarningMinutes(at: t0 + 599), 1)
+        XCTAssertNil(record.finalWarningMinutes(at: t0 + 600))
+        record.closeAt = t0 + 599
+        XCTAssertNil(record.finalWarningMinutes(at: t0 + 300))
+        record.closeAt = t0 + 600
+        record.status = .updated
+        XCTAssertNil(record.finalWarningMinutes(at: t0 + 300))
+    }
+
     func testClosedAppInstallsAtOnceAfterCoolingOff() {
         let update = AvailableUpdate(version: "2.0", releaseDate: t0)
         XCTAssertEqual(decide(update, timing(coolingOff: 0), at: t0, running: false).action, .install)

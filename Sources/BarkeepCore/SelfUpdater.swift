@@ -131,7 +131,7 @@ public struct SelfUpdateState: Codable, Sendable, Equatable {
     /// against the API's rate limit, which many Macs behind one address share.
     public var etag: String?
     public var releases: [Release] = []
-    /// The last outcome of a run that could install (not `--check`).
+    /// Latest report, including checks so the next daemon pass can publish them if State.json was busy.
     public var lastReport: SelfUpdateReport?
 
     public init() {}
@@ -222,7 +222,7 @@ public final class SelfUpdater {
             if report.action == .failed { log.error(report.message) } else { log.info(report.message) }
         }
         if isRoot {
-            if !checkOnly { state.lastReport = report }
+            if !checkOnly || testFeed == nil { state.lastReport = report }
             // A test feed's releases must not stand in for GitHub's in later runs.
             if testFeed != nil, let saved = SelfUpdateState.load(from: statePath, requireRootOwnership: stateMustBeRootOwned) {
                 state.releases = saved.releases

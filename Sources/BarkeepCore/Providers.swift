@@ -136,7 +136,8 @@ public struct UpdateFinder: Sendable {
     }
 
     /// A stable key identifying the feed query for ETag caching and per-cycle deduplication.
-    public static func cacheKey(for app: InstalledApp, source: AppSourceDefinition) -> String? {
+    public static func cacheKey(for app: InstalledApp, source: AppSourceDefinition,
+                                systemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String? {
         switch source.kind {
         case .gitHub:
             return "github:\((source.repository ?? "").lowercased()):\(source.assetPattern ?? "")"
@@ -146,9 +147,15 @@ public struct UpdateFinder: Sendable {
             }
             return "eb:\(source.feedURL ?? ""):\(source.channel ?? "latest"):\(source.assetPattern ?? "")"
         case .sparkle:
-            return "sparkle:\(source.feedURL ?? "")"
+            // The cached releases have already been filtered by minimum and maximum macOS version.
+            return "sparkle:\(systemVersion.majorVersion).\(systemVersion.minorVersion).\(systemVersion.patchVersion):\(source.feedURL ?? "")"
         case .json:
-            return "json:\(source.feedURL ?? ""):\(source.versionPath ?? source.versionPattern ?? ""):\(source.downloadURL ?? source.downloadPath ?? "")"
+            // Keep paths distinct from patterns and literals. Colons can occur in any field.
+            let fields = [source.feedURL, source.versionPath, source.versionPattern, source.releaseDatePath,
+                          source.downloadURL, source.downloadPath]
+            return "json2:" + fields.map { field in
+                field.map { "\($0.utf8.count):\($0)" } ?? "-"
+            }.joined()
         case .squirrel:
             return "squirrel:\(source.feedURL ?? ""):\(source.channel ?? "stable"):\(app.metadata.architectures == ["x86_64"] ? "x64" : "arm64")"
         case .appStore:
