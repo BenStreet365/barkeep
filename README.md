@@ -66,7 +66,7 @@ this order:
 |---|---|---|
 | **Your profile** | `AppSources` | Whatever you tell it (any type below). Always wins. |
 | **Mac App Store** | `Contents/_MASReceipt` | The App Store's version, for reporting. The App Store (or your MDM's VPP) installs it. |
-| **barkeep's catalog** | Bundle ID | Built-in sources for Chrome, Firefox, Zoom, Slack, Discord, Docker Desktop, VS Code, ChatGPT, Claude, Tailscale, Obsidian, UTM, balenaEtcher, Thonny, Bambu Studio, Raspberry Pi Imager, Mullvad Browser and Decant, each pinned to the vendor's Team ID. It also lists apps barkeep does not support (see below). |
+| **barkeep's catalog** | Bundle ID | Built-in sources for Chrome, Antigravity, Firefox, Zoom, Slack, Discord, Docker Desktop, VS Code, ChatGPT, Claude, Tailscale, Obsidian, UTM, Etcher (formerly balenaEtcher), Thonny, Bambu Studio, Raspberry Pi Imager, Mullvad Browser and Decant, each pinned to the vendor's Team ID. It also lists apps barkeep does not support (see below). |
 | **Sparkle** | `SUFeedURL` in Info.plist | The appcast, with the EdDSA signature the app's `SUPublicEDKey` expects. Skips beta channels, informational items, deltas and items for newer macOS. |
 | **Squirrel (VS Code style)** | `updateUrl` in `Resources/app/product.json` | `<updateUrl>/api/update/darwin-arm64/<quality>/latest`, with its SHA-256. VS Code forks without that API (Kiro) publish a static file instead, `<updateUrl>/<quality>/metadata-darwin-arm64-<quality>.json`, which barkeep reads when the API isn't there. That file has no checksum, so those updates rely on the signature and notarisation checks in "How barkeep stops fake updates". |
 | **electron-builder** | `Resources/app-update.yml` | `latest-mac.yml` from GitHub, a generic URL or S3, with its SHA-512 and release date. |

@@ -23,6 +23,10 @@ final class FeedTests: XCTestCase {
                      ownerUID: 0, signing: nil, signatureProblem: nil, designatedRequirement: nil, metadata: UpdateMetadata())
     }
 
+    func testEmptyBuildIsOmittedFromDisplayVersion() {
+        XCTAssertEqual(app(short: "02.09.02.62", build: "").displayVersion, "02.09.02.62")
+    }
+
     func testIsNewer() {
         XCTAssertTrue(AvailableUpdate(version: "1.2").isNewer(than: app(short: "1.1", build: "40")))
         XCTAssertFalse(AvailableUpdate(version: "1.1").isNewer(than: app(short: "1.1", build: "40")))
@@ -216,6 +220,33 @@ final class FeedTests: XCTestCase {
         XCTAssertNotNil(update.releaseDate)
     }
 
+    func testAntigravityUsesAppleSiliconManifest() throws {
+        var installed = app(short: "2.42.0", build: "2.42.0")
+        installed.bundleIdentifier = "com.google.antigravity"
+        let feed = "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/"
+        installed.metadata.electronUpdate = ["provider": "generic", "url": feed]
+        var source = try XCTUnwrap(SourceResolver.resolve(installed, config: Configuration()).0?.definition)
+        XCTAssertEqual(source.kind, .electronBuilder)
+        XCTAssertEqual(source.expectedTeamIdentifier, "EQHXZ8M8AV")
+        XCTAssertEqual(source.feedURL, feed)
+
+        let fixtures = try Fixtures()
+        let download = "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.42.0-6194469217894400/darwin-arm/Antigravity.zip"
+        _ = try fixtures.write("""
+            version: 2.42.0
+            files:
+              - url: \(download)
+                sha512: YXJtNjQ=
+                size: 238396360
+            """, to: "latest-arm64-mac.yml")
+        source.feedURL = fixtures.root.absoluteString
+        let finder = UpdateFinder(config: Fixtures.testConfiguration(), log: Fixtures.quietLog())
+        let update = try XCTUnwrap(finder.latest(for: installed, source: source))
+        XCTAssertEqual(update.downloadURL, download)
+        XCTAssertEqual(update.sha512, "YXJtNjQ=")
+        XCTAssertFalse(update.isNewer(than: installed))
+    }
+
     func testYAMLParsing() {
         let flat = SimpleYAML.parseFlat("provider: github\nowner: 'acme'\nrepo: \"app\"\n# comment\nupdaterCacheDirName: x\n")
         XCTAssertEqual(flat["provider"], "github")
@@ -314,6 +345,26 @@ final class FeedTests: XCTestCase {
             .map { UpdateFinder.GitHubRelease.Asset(name: $0, browserDownloadUrl: $0, size: 1, digest: nil) }
         XCTAssertEqual(UpdateFinder.pickGitHubAsset(assets, pattern: BuiltInCatalog.entry(for: "md.obsidian")?.assetPattern)?.name,
                        "Obsidian-1.14.5.dmg")
+    }
+
+    func testCatalogMacDiskImages() throws {
+        let cases = [
+            ("com.bambulab.bambu-studio", "Bambu_Studio_v02.09.02.65-20261207204539.dmg",
+             "Bambu_Studio_mac-v02.09.02.62.dmg", "Bambu_Studio_v02.09.02.65-20261207204539.zip"),
+            ("io.balena.etcher", "Etcher-2.1.12-arm64.dmg",
+             "balenaEtcher-2.1.0-arm64.dmg", "Etcher-2.1.12-x64.dmg"),
+            ("com.raspberrypi.rpi-imager", "imager_2.1.0.dmg",
+             "rpi-imager-2.0.12.dmg", "imager_2.1.0.dmg.spdx.json"),
+        ]
+        for (id, current, previous, other) in cases {
+            let pattern = try XCTUnwrap(BuiltInCatalog.entry(for: id)?.assetPattern)
+            for name in [current, previous] {
+                let assets = [other, name].map {
+                    UpdateFinder.GitHubRelease.Asset(name: $0, browserDownloadUrl: $0, size: 1, digest: nil)
+                }
+                XCTAssertEqual(UpdateFinder.pickGitHubAsset(assets, pattern: pattern)?.name, name, id)
+            }
+        }
     }
 
     func testSquirrelFeed() throws {

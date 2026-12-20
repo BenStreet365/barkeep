@@ -3,6 +3,17 @@
 Release notes for barkeep. The release workflow publishes the section for each version as its
 GitHub Release notes, so write them for admins.
 
+## 0.5.2
+
+### Fixed
+
+- Antigravity update checks now use Google's Apple silicon feed. The default feed returned
+  HTTP 404.
+- Bambu Studio, Etcher and Raspberry Pi Imager update checks now recognise the current
+  Mac download filenames on GitHub and still accept the older names.
+- Barkeep no longer shows empty parentheses after the version when an app such as Bambu
+  Studio leaves its build number blank.
+
 ## 0.5.1
 
 ### Fixed

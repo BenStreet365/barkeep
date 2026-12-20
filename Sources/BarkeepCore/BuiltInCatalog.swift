@@ -17,6 +17,11 @@ public enum BuiltInCatalog {
             versionPath: "releases.0.version", releaseDatePath: "releases.0.serving.startTime",
             downloadURL: "https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg",
             expectedTeamIdentifier: "EQHXZ8M8AV", note: "Also updated by Google Software Update"),
+        // Antigravity sets its architecture-specific channel at runtime, outside app-update.yml.
+        AppSourceDefinition(
+            bundleIdentifier: "com.google.antigravity", kind: .electronBuilder,
+            feedURL: "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/",
+            expectedTeamIdentifier: "EQHXZ8M8AV", channel: "latest-arm64"),
         AppSourceDefinition(
             bundleIdentifier: "org.mozilla.firefox", kind: .json,
             feedURL: "https://product-details.mozilla.org/1.0/firefox_versions.json",
@@ -75,7 +80,7 @@ public enum BuiltInCatalog {
             expectedTeamIdentifier: "WDNLXAD4W8"),
         AppSourceDefinition(
             bundleIdentifier: "io.balena.etcher", kind: .gitHub,
-            repository: "balena-io/etcher", assetPattern: "^balenaEtcher-.*-arm64\\.dmg$",
+            repository: "balena-io/etcher", assetPattern: "^(?:balena)?Etcher-.*-arm64\\.dmg$",
             expectedTeamIdentifier: "66H43P8FRG"),
         AppSourceDefinition(
             bundleIdentifier: "org.thonny.Thonny", kind: .gitHub,
@@ -83,11 +88,11 @@ public enum BuiltInCatalog {
             expectedTeamIdentifier: "2SA9D4CVU8"),
         AppSourceDefinition(
             bundleIdentifier: "com.bambulab.bambu-studio", kind: .gitHub,
-            repository: "bambulab/BambuStudio", assetPattern: "^Bambu_Studio_mac-.*\\.dmg$",
+            repository: "bambulab/BambuStudio", assetPattern: "^Bambu_Studio_(?:mac-.*|v[0-9.]+-[0-9]+)\\.dmg$",
             expectedTeamIdentifier: "T3UBR9Y3B2"),
         AppSourceDefinition(
             bundleIdentifier: "com.raspberrypi.rpi-imager", kind: .gitHub,
-            repository: "raspberrypi/rpi-imager", assetPattern: "^rpi-imager-.*\\.dmg$",
+            repository: "raspberrypi/rpi-imager", assetPattern: "^(?:rpi-imager-.*|imager_[0-9.]+)\\.dmg$",
             expectedTeamIdentifier: "8RDZTRXE62"),
         AppSourceDefinition(
             bundleIdentifier: "net.mullvad.mullvadbrowser", kind: .json,

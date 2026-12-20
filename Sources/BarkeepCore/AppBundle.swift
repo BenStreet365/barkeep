@@ -21,7 +21,7 @@ public struct AppBundle: Sendable {
 
     public static func displayVersion(short: String?, build: String?) -> String {
         switch (short, build) {
-        case let (s?, b?) where s != b: "\(s) (\(b))"
+        case let (s?, b?) where !b.isEmpty && s != b: "\(s) (\(b))"
         case let (s?, _): s
         case let (nil, b?): b
         default: "unknown"
