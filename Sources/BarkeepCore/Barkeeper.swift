@@ -417,6 +417,9 @@ public final class Barkeeper {
                 return set(&record, .failed, record.feedFailureMessage ?? "Cannot check for updates to \(app.name)")
             }
             record.lastExitCode = nil
+            if source.definition.kind == .appStore {
+                return set(&record, .managedElsewhere, "\(app.name) is updated by the App Store")
+            }
             let recently = record.lastUpdated.map { now.timeIntervalSince($0) < 24 * 3600 } ?? false
             let how = record.updatedBySelf == true ? "\(app.name) updated itself to \(app.displayVersion)" : "Updated \(app.name) to \(app.displayVersion)"
             return set(&record, recently ? .updated : .upToDate, recently ? how : "\(app.name) \(app.displayVersion) is up to date")

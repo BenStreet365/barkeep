@@ -22,6 +22,7 @@ struct MainView: View {
     // The filter, the statuses hidden and the table's columns are remembered between launches.
     @AppStorage("AppFilter") private var filter: AppFilter = .all
     @AppStorage("HiddenStatuses") private var hiddenStatusList = [AppStatus.noSource, .managedElsewhere].map(\.rawValue).joined(separator: ",")
+    @AppStorage("ShowsAppStoreApps") private var showsAppStoreApps = false
     @AppStorage("TableColumns") private var columnData = Data()
     @AppStorage("ShowsInspector") private var showsInspector = true
     @State private var search = ""
@@ -62,8 +63,12 @@ struct MainView: View {
         }
     }
 
+    func isHidden(_ record: AppRecord) -> Bool {
+        record.managedByAppStore ? !showsAppStoreApps : hiddenStatuses.contains(record.status)
+    }
+
     var rows: [AppRecord] {
-        model.apps.filter { filter.includes($0) && !hiddenStatuses.contains($0.status) }
+        model.apps.filter { filter.includes($0) && !isHidden($0) }
             .filter { search.isEmpty || $0.app.name.localizedCaseInsensitiveContains(search) || $0.app.bundleIdentifier.localizedCaseInsensitiveContains(search) }
             .sorted(using: sortOrder)
     }
@@ -159,19 +164,20 @@ struct MainView: View {
     }
 
     var filterMenu: some View {
-        let hiddenCount = model.apps.filter { filter.includes($0) && hiddenStatuses.contains($0.status) }.count
+        let hiddenCount = model.apps.filter { filter.includes($0) && isHidden($0) }.count
         return Menu {
             Section("Show Apps That Are") {
                 ForEach(AppStatus.allCases, id: \.self) { status in
                     Toggle(status.label, isOn: shows(status))
                 }
+                Toggle(AppRecord.appStoreLabel, isOn: $showsAppStoreApps)
             }
             Section("Columns") {
                 Toggle("Source", isOn: shows(column: "source", hiddenByDefault: true))
                 Toggle("Location", isOn: shows(column: "location", hiddenByDefault: true))
             }
         } label: {
-            Label("Filter", systemImage: hiddenStatuses.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+            Label("Filter", systemImage: hiddenStatuses.isEmpty && showsAppStoreApps ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
         }
         .help(hiddenCount == 0 ? "Choose which apps and columns to show" : "\(hiddenCount) apps hidden by the filter")
     }
@@ -193,8 +199,8 @@ struct MainView: View {
             TableColumn("Available") { record in Text(record.available?.displayVersion ?? "").monospacedDigit() }
                 .width(min: 80, ideal: 110)
                 .customizationID("available")
-            TableColumn("Status", value: \.status.rawValue) { record in StatusLabel(status: record.status) }
-            .width(min: 110, ideal: 130)
+            TableColumn("Status", value: \.statusLabel) { record in StatusLabel(record: record) }
+            .width(min: 110, ideal: 205)
             .customizationID("status")
             TableColumn("Source") { record in Text(record.source?.definition.kind.rawValue ?? "—").foregroundStyle(.secondary) }
                 .width(min: 70, ideal: 100)
@@ -223,11 +229,13 @@ struct MainView: View {
 /// A status in the table, coloured by kind. A selected row has a prominent background, where
 /// the colours would be unreadable, so it takes the row's own text colour instead.
 struct StatusLabel: View {
-    let status: AppStatus
+    let record: AppRecord
+    var status: AppStatus { record.managedByAppStore ? .managedElsewhere : record.status }
     @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
-        Label(status.label, systemImage: status.symbol)
+        Label(record.statusLabel, systemImage: status.symbol)
+            .help(record.statusLabel)
             .foregroundStyle(prominence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(color))
     }
 
@@ -293,7 +301,7 @@ struct AppDetail: View {
                         AppIcon(path: record.app.path, size: 48)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(record.app.displayName).font(.title3.weight(.semibold)).lineLimit(2)
-                            StatusLabel(status: record.status).font(.callout)
+                            StatusLabel(record: record).font(.callout)
                         }
                     }
                     Text(record.message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -354,6 +362,9 @@ struct AppDetail: View {
                         row("Feed", source.definition.feedURL ?? source.definition.repository)
                         row("Expected team", source.definition.expectedTeamIdentifier)
                         row("Last checked", record.lastChecked.map(date))
+                    } else if record.managedByAppStore {
+                        row("Type", "App Store")
+                        row("Found from", "Mac App Store receipt")
                     } else {
                         Text("Barkeep doesn't know where this app's updates come from. An administrator can add it to AppSources in the profile.")
                             .font(.callout).foregroundStyle(.secondary)

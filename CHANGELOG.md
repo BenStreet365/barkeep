@@ -3,6 +3,15 @@
 Release notes for barkeep. The release workflow publishes the section for each version as its
 GitHub Release notes, so write them for admins.
 
+## 0.5.3
+
+### Fixed
+
+- Barkeep.app now labels App Store apps **Managed by the App Store** in grey and
+  excludes them from the count of monitored apps. They're hidden by default.
+  Choose **Filter → Managed by the App Store** to see them and any newer versions
+  Barkeep found. The App Store or your MDM handles installation.
+
 ## 0.5.2
 
 ### Fixed

@@ -125,6 +125,42 @@ final class SourceResolverTests: XCTestCase {
         XCTAssertEqual(SourceResolver.resolve(app("com.google.Chrome") { $0.hasAppStoreReceipt = true }, config: config).0?.origin, .profile)
     }
 
+    func testAppStoreReportsVersionsWithoutSchedulingAnInstall() {
+        let barkeeper = Barkeeper(config: Configuration(), log: Fixtures.quietLog())
+        let installed = app("com.example.store") { $0.hasAppStoreReceipt = true }
+        var state = State()
+        var options = CycleOptions()
+        options.requestedPaths = [installed.path]
+        var record = barkeeper.carryOver(installed, previous: nil)
+        for version in ["1", "2", "1"] {
+            barkeeper.evaluate(&record, options: options, state: &state, records: [],
+                               feeds: [installed.path: .success([AvailableUpdate(version: version)])])
+            XCTAssertEqual(record.status, .managedElsewhere)
+            XCTAssertTrue(record.managedByAppStore)
+            XCTAssertEqual(record.available?.version, version == "2" ? "2" : nil)
+            XCTAssertNil(record.selected)
+            XCTAssertNil(record.deadline)
+        }
+    }
+
+    func testAppStoreLabelRespectsErrorsAndOverrides() {
+        let installed = app("com.example.store") { $0.hasAppStoreReceipt = true }
+        var record = AppRecord(app: installed, status: .upToDate, message: "")
+        record.source = SourceResolver.resolve(installed, config: Configuration()).0
+        XCTAssertTrue(record.managedByAppStore, "Reports from an older daemon")
+        record.status = .failed
+        XCTAssertFalse(record.managedByAppStore)
+        var config = Configuration()
+        config.appSources = [AppSourceDefinition(bundleIdentifier: installed.bundleIdentifier, kind: .vendor)]
+        record.source = SourceResolver.resolve(installed, config: config).0
+        record.status = .managedElsewhere
+        XCTAssertFalse(record.managedByAppStore)
+
+        let apple = app("com.apple.example") { $0.hasAppStoreReceipt = true }
+        XCTAssertTrue(AppRecord(app: apple, status: .apple, message: "").managedByAppStore)
+        XCTAssertFalse(AppRecord(app: app("com.apple.example"), status: .apple, message: "").managedByAppStore)
+    }
+
     func testVSCodeStyleProductJSON() {
         let resolved = SourceResolver.resolve(app("com.todesktop.cursor") {
             $0.productUpdateURL = "https://update.example.com"; $0.productQuality = "stable"

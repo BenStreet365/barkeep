@@ -351,7 +351,9 @@ Barkeep.app is started in every user's session at login by a LaunchAgent, unless
   **Release Notes…** link when a Sparkle feed supplies one (a
   standard user sees the apps outside home folders and those in their own; administrators see
   every user's). Its Filter menu hides apps by status and shows or hides columns; by default it
-  hides apps with an unknown source or updated elsewhere, and the Source and Location columns.
+  hides apps with an unknown source, apps updated elsewhere and the Source and Location columns.
+  Choose **Filter → Managed by the App Store** to see App Store apps and any newer versions
+  Barkeep found. The App Store or your MDM handles those updates.
   Each user's choices are remembered;
 - lets users update an app now, or check for updates, if `AllowUserInitiatedUpdates` allows;
 - shows every setting in its Settings window, and lets an administrator change the ones the

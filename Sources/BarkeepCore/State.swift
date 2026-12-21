@@ -112,6 +112,15 @@ public struct AppRecord: Codable, Sendable, Equatable, Identifiable {
 
     public var needsAttention: Bool { [.waitingForQuit, .closingSoon, .installing].contains(status) }
 
+    /// Apple apps skip source resolution. Older reports can also mark a Store app up to date.
+    public var managedByAppStore: Bool {
+        switch status {
+        case .apple: app.metadata.hasAppStoreReceipt
+        case .managedElsewhere, .upToDate, .updated: source?.definition.kind == .appStore
+        default: false
+        }
+    }
+
     /// The final warning depends on the clock even when the daemon's state hasn't changed.
     public func finalWarningMinutes(at now: Date) -> Int? {
         guard status == .closingSoon, let deadline, let closeAt,

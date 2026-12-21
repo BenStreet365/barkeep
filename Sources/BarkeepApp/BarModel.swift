@@ -61,7 +61,7 @@ final class BarModel {
 
     var summary: String {
         guard let state else { return "Barkeep's service hasn't reported yet" }
-        let monitored = state.apps.filter { ![.excluded, .unsupported, .apple, .noSource].contains($0.status) }.count
+        let monitored = state.apps.filter { ![.excluded, .unsupported, .apple, .noSource].contains($0.status) && !$0.managedByAppStore }.count
         let installing = apps.filter { $0.status == .installing }.count
         let ready = readyToUpdate.count
         let failedOnly = apps.filter { $0.status == .failed && $0.available == nil }.count
@@ -75,7 +75,7 @@ final class BarModel {
         } else if cooling > 0 {
             return "\(cooling) update\(cooling == 1 ? "" : "s") cooling off"
         }
-        return "All \(monitored) monitored apps are up to date"
+        return monitored == 0 ? "No monitored apps" : "All \(monitored) monitored apps are up to date"
     }
 
     func reload(checkClock: Bool = false) {
@@ -229,6 +229,11 @@ final class BarModel {
     func isRunning(_ record: AppRecord) -> Bool {
         NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL.path == record.app.path }
     }
+}
+
+extension AppRecord {
+    static let appStoreLabel = "Managed by the App Store"
+    var statusLabel: String { managedByAppStore ? Self.appStoreLabel : status.label }
 }
 
 extension AppStatus {
